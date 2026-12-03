@@ -4,13 +4,13 @@
 [![Tests](https://github.com/a06342637/ali-oss/actions/workflows/test.yml/badge.svg)](https://github.com/a06342637/ali-oss/actions/workflows/test.yml)
 [![License](https://img.shields.io/github/license/a06342637/ali-oss)](LICENSE)
 
-> Dujiao-Next、Komari、自定义目录和 MySQL/MariaDB 的统一备份方案；支持本地归档、阿里云 OSS、SFTP/SSH 双远端、定时任务、完整性校验和备份历史。
+> Dujiao-Next、Komari、哪吒、自定义目录和 MySQL/MariaDB 的统一备份方案；支持本地归档、阿里云 OSS、SFTP/SSH 双远端、定时任务、完整性校验和备份历史。
 
-面向 Debian / Ubuntu 服务器的专业交互式备份管理器。一个脚本统一管理数据源、本地归档、远端同步、保留策略、定时任务、完整性校验和执行历史。当前仍是“一个活动任务配置”，可随时在四种类型之间切换。
+面向 Debian / Ubuntu 服务器的专业交互式备份管理器。一个脚本统一管理数据源、本地归档、远端同步、保留策略、定时任务、完整性校验和执行历史。当前仍是“一个活动任务配置”，可随时在五种类型之间切换。
 
-当前版本：`v1.3.1`
+当前版本：`v1.4.0`
 
-本次更新：独角数安装目录、数据库模式和容器自动识别，回车确认或手动修改；兼容官方二进制 SQLite 安装；修复 SFTP 校验失败误报成功、PostgreSQL 导出旧库、归档校验与升级写入失败的问题。
+本次更新：新增哪吒 Docker/systemd/OpenRC 部署识别与停机一致性备份；Komari 支持自动识别 Docker 和官方二进制/systemd 数据目录；Region ID 按阿里云官方列表校验，错误输入无法进入下一项；目录写入冲突与首次备份失败会给出准确原因。
 
 ## 功能概览
 
@@ -23,6 +23,7 @@
    - 数据库、上传文件与关键配置完整归档
 2. **探针备份（Komari）**
    - 自动识别 Docker 容器 `/app/data` 的宿主机挂载
+   - 自动识别官方二进制/systemd 的工作目录与 `data/`
    - SQLite Online Backup，一致处理 WAL 数据库
    - 完整归档主题和其他 data 文件
 3. **自定义目录备份**
@@ -33,6 +34,11 @@
    - 自动扫描本机客户端、安装包、systemd 服务和 Docker 数据库容器
    - 支持宿主机 TCP、Unix Socket、远程 MySQL、Docker 容器内本地连接
    - 支持指定数据库、全部业务数据库或全实例备份
+5. **探针备份（哪吒 Dashboard）**
+   - 自动识别 Docker 数据挂载、systemd 工作目录和官方 OpenRC 部署
+   - 暂停原本运行的面板，复制完整数据后立即启动
+   - 包含 `data/config.yaml`、`sqlite.db`、WAL 和 data 内的 TSDB 数据
+   - 归档面板目录中的 Compose/程序文件及独立部署服务定义
 
 ### 存储目标
 
@@ -71,7 +77,7 @@ bash /tmp/dujiao-backup.sh install
 
 1. 选择 OSS、SFTP、双远端或仅本地
 2. 配置并测试远端连接
-3. 选择四种备份任务之一
+3. 选择五种备份任务之一
 4. 自动识别或交互配置数据源
 5. 设置当前任务类型的保留数量
 6. 配置 systemd 定时任务
@@ -115,7 +121,7 @@ dujiao-backup
 - SFTP 主机、端口、用户、目录、主机指纹和专用密钥
 - systemd 定时间隔
 
-系统当前采用**单个当前任务**模型。切换任务类型不会删除原任务归档；保留策略只清理当前任务类型的标准文件名，历史页面会集中显示四种类型的所有归档。
+系统当前采用**单个当前任务**模型。切换任务类型不会删除原任务归档；保留策略只清理当前任务类型的标准文件名，历史页面会集中显示五种类型的所有归档。
 
 ## 自定义目录备份
 
@@ -154,6 +160,8 @@ SHA256SUMS
 该策略让归档可以做严格的类型和路径校验。若业务目录确实依赖符号链接，应改为备份链接指向的真实数据目录。
 
 目录备份属于文件级快照。高频写入应用应在备份窗口暂停写入，或先创建 LVM/ZFS/Btrfs/云盘快照，再将快照挂载目录配置为数据源。
+
+如果 `tar` 报 `file changed as we read it`，脚本会明确说明源目录在备份时仍有写入，并停止发布、上传和保留清理。不要忽略此错误：正在运行的哪吒请改选 **5) 哪吒备份**，Komari 请改选 **2) Komari**。首次备份失败时配置仍会保存，修正任务后可直接执行 `dujiao-backup backup`，不必重装。
 
 ### 恢复目录备份
 
@@ -293,7 +301,7 @@ PostgreSQL 导出读取应用当前 `database.dsn` 的数据库名称，支持 l
 
 ## Komari 探针备份
 
-脚本通过 Docker Inspect 查找容器 `/app/data` 的唯一宿主机 Mount Source，并在每次备份前复核挂载关系，避免容器重建后误备份旧目录。
+脚本自动扫描 Docker 容器和 systemd 服务：Docker 通过 Inspect 查找 `/app/data` 的唯一宿主机挂载，并在每次备份前复核；官方二进制安装从服务的 `WorkingDirectory/data` 查找 `komari.db`，兼容默认 `/opt/komari/data`。多个实例会列出供选择，识别值可确认或修改；手工二进制部署也可直接填写实际 data 目录，无需 Docker。
 
 每份 `komari-YYYYMMDD-HHMMSS.tar` 包含：
 
@@ -310,6 +318,45 @@ SHA256SUMS
 3. 执行 `PRAGMA quick_check`
 4. 重新打包完整 `data/` 目录
 
+## 哪吒 Dashboard 备份
+
+在任务类型中选择 **5) 哪吒**。依据[哪吒官方手动备份与迁移说明](https://nezha.wiki/guide/q5.html)，默认面板目录是 `/opt/nezha/dashboard`：
+
+- Docker：识别官方哪吒镜像、容器 `/dashboard/data` 的宿主机挂载和 Compose 项目目录；容器改名也可识别。
+- systemd：从哪吒 Dashboard 服务的 `WorkingDirectory` 识别面板目录。
+- OpenRC：识别官方 `nezha-dashboard` 服务和默认目录，也可手动指定服务和目录。
+
+多个实例会列出供选择；部署方式、容器/服务名和面板目录都可修改，保存前再次验证。不会把 Agent 服务当成 Dashboard。
+
+每份 `nezha-YYYYMMDD-HHMMSS.tar` 包含：
+
+```text
+dashboard.tar.gz
+manifest.txt
+SHA256SUMS
+```
+
+`dashboard.tar.gz` 内统一为 `dashboard/`：包含面板原目录的普通文件和目录、实际挂载的完整 `dashboard/data/`，以及独立安装的 `dashboard/backup-service.txt` 服务定义参考副本。数据库、WAL、配置、主题、面板内置备份设置和 data 内的 TSDB 都一起保存。Docker 数据即使挂载在另一个宿主机目录，也会写入归档中的 `dashboard/data/`。
+
+每轮按官方整目录方法，**先暂停 Dashboard，复制数据后立即启动，再压缩、校验和上传**。只启动备份前正在运行的面板；原本停止的面板保持停止。复制失败、停止失败或收到 Ctrl+C/SIGTERM 时，退出清理会尝试启动面板；启动失败会明确报错，停止上传及清理。此方法会短暂中断监控与告警，不停止 Agent。
+
+当前支持标准 `data/config.yaml`、`data/sqlite.db` 布局。为避免遗漏或备份旧库，自定义 `-c/-db`、外部存储/证书路径、额外 Docker 挂载和通过环境变量设置的 TSDB/证书路径会被拒绝，并提示核对实际范围。符号链接及特殊文件同样拒绝。反向代理配置、外部证书和外部 TSDB 需要另行备份。
+
+Dashboard v2.8.0 及以上还提供[官方内置加密备份](https://nezha.wiki/guide/backup.html)，其 `.nzbak` 不包含 TSDB 和部署文件。本脚本生成普通 TAR 完整目录归档，请按下面的手动流程恢复。
+
+### 恢复哪吒备份
+
+```bash
+dujiao-backup verify /opt/dujiao-backup/backups/nezha-YYYYMMDD-HHMMSS.tar
+mkdir -p /root/restore-nezha
+tar -xf /opt/dujiao-backup/backups/nezha-YYYYMMDD-HHMMSS.tar -C /root/restore-nezha
+tar -xzf /root/restore-nezha/dashboard.tar.gz -C /root/restore-nezha
+```
+
+恢复到相同或兼容的 Dashboard 版本，先按实际部署方式停止目标面板并保留旧数据，再将解出的整个 `dashboard/data/` 放到目标实际数据目录，保留权限和所有权。Docker 可执行 `docker stop --time 60 <容器名>` / `docker start <容器名>`；独立安装使用 `systemctl stop/start nezha-dashboard` 或 `rc-service nezha-dashboard stop/start`。程序、Compose 和服务定义需按目标机器的架构、路径、镜像版本核对后使用。
+
+恢复后直接启动，检查登录、Agent 重连、配置和历史数据。不要再次运行哪吒“安装面板/修改配置”，避免覆盖已恢复的配置；迁移和详细启停步骤请参照官方说明。
+
 ## 阿里云 OSS
 
 配置项：
@@ -321,6 +368,8 @@ SHA256SUMS
 - Bucket 内保存目录
 - Bucket 是否开启版本控制
 - 超出保留数时是否永久删除对象全部历史版本
+
+Region ID 使用[阿里云 OSS 官方地域列表](https://help.aliyun.com/zh/oss/user-guide/regions-and-endpoints)校验：香港填写 `cn-hongkong`，`oss-cn-hongkong` 属于 Endpoint 的前半段，输入后会被拒绝并要求重填。常规 OSS Endpoint 还会检查与 Region ID 是否一致；地域列表若日后新增地域，需要随脚本更新。
 
 上传后脚本会核对：
 
@@ -376,7 +425,7 @@ dujiao-backup history
 历史分为两部分：
 
 1. **结构化执行记录**：开始/完成时间、耗时、任务类型、任务名称、归档、大小、目标和失败阶段
-2. **本地归档历史**：四种任务的归档按时间倒序显示，并标明 OSS/SFTP 校验标记状态
+2. **本地归档历史**：五种任务的归档按时间倒序显示，并标明 OSS/SFTP 校验标记状态
 
 历史记录文件：
 
@@ -475,12 +524,13 @@ dujiao-backup version
 dujiao-backup update
 ```
 
-`v1.3.1` 保持 `CONFIG_VERSION=1`，旧配置可直接加载：
+`v1.4.0` 保持 `CONFIG_VERSION=1`，旧配置可直接加载：
 
 - 旧配置没有新增字段时自动使用安全默认值
 - 原 `dujiao` / `komari` 任务不受影响
 - 原归档名、OSS/SFTP 标记和保留策略继续兼容
-- 进入配置中心后可切换到 `directory` 或 `mysql`
+- 进入配置中心后可切换到 `directory`、`mysql` 或 `nezha`；旧 Komari 配置默认继续使用 Docker
+- 已把 `/opt/nezha` 配置成自定义目录的用户，升级后请进入配置中心，改选 **5) 哪吒**并确认识别的部署方式
 
 ## 系统要求
 
@@ -488,7 +538,7 @@ dujiao-backup update
 - root
 - Bash 4.4+
 - `apt-get`
-- Komari 和 Dujiao 的 Docker / PostgreSQL 模式需要 Docker；Dujiao 二进制 SQLite 模式无需 Docker
+- Docker 部署需要 Docker；Komari 和 Dujiao 的二进制 SQLite 模式无需 Docker；哪吒独立安装需要可管理面板的 systemd/OpenRC
 - MySQL 宿主机模式需要 `mysql`/`mariadb` 和 `mysqldump`/`mariadb-dump`；向导可自动安装
 - OSS 模式支持 amd64 / arm64 的 `ossutil`
 
@@ -506,6 +556,8 @@ GitHub Actions 包含：
 - Debian bookworm / trixie 自检
 - Dujiao SQLite / PostgreSQL 集成测试
 - Komari WAL 一致性测试
+- 哪吒 Docker/systemd/OpenRC 识别、完整数据恢复、停止状态保留、失败与中断后恢复运行测试
+- Region ID 错误输入拦截、Endpoint 地域匹配、Komari 二进制 WAL 在线快照恢复测试
 - 自定义目录备份、恢复、保留与恶意链接拒绝测试
 - MySQL/MariaDB TCP 与 Docker 模式备份、校验和真实恢复测试
 - OSS 上传、补传、校验与保留测试

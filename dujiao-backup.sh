@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly PROGRAM_NAME="Server Backup Manager"
-readonly VERSION="1.3.1"
+readonly VERSION="1.4.0"
 readonly REPOSITORY_URL="https://github.com/a06342637/ali-oss"
 readonly RAW_SCRIPT_URL="https://raw.githubusercontent.com/a06342637/ali-oss/main/dujiao-backup.sh"
 readonly INSTALL_DIR="/opt/dujiao-backup"
@@ -35,6 +35,8 @@ PENDING_ARCHIVE=""
 ACTIVE_BACKUP_RUN=0
 ACTIVE_RUN_ID=""
 ACTIVE_RUN_STARTED=""
+NEZHA_RESUME_MODE=""
+NEZHA_RESUME_TARGET=""
 declare -a TEMP_PATHS=()
 
 CONFIG_VERSION="1"
@@ -50,6 +52,12 @@ DUJIAO_UPLOAD_DIR=""
 KOMARI_CONTAINER="komari"
 KOMARI_DATA_DIR="/komari/data"
 KOMARI_DB_FILE="/komari/data/komari.db"
+KOMARI_MODE="docker"
+NEZHA_MODE="docker"
+NEZHA_DASHBOARD_DIR="/opt/nezha/dashboard"
+NEZHA_DATA_DIR="/opt/nezha/dashboard/data"
+NEZHA_CONTAINER="nezha-dashboard"
+NEZHA_SERVICE="nezha-dashboard"
 CUSTOM_DIR_NAME="自定义目录"
 CUSTOM_DIR="/var/www"
 MYSQL_TASK_NAME="MySQL 数据库"
@@ -154,6 +162,9 @@ finish_log_capture() {
 cleanup() {
   local path
   set +e
+  if [[ -n "$NEZHA_RESUME_MODE" ]]; then
+    resume_nezha_dashboard || error "哪吒面板自动启动失败，请手动启动：$NEZHA_RESUME_MODE / $NEZHA_RESUME_TARGET"
+  fi
   if [[ "$ACTIVE_BACKUP_RUN" -eq 1 ]]; then
     finish_backup_history "failed" "$CREATED_ARCHIVE" "$CURRENT_STEP"
   fi
@@ -175,6 +186,9 @@ cleanup() {
 
 trap 'on_error "$?" "$LINENO" "$BASH_COMMAND"' ERR
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 register_temp() { TEMP_PATHS+=("$1"); }
 
@@ -190,6 +204,7 @@ backup_task_name() {
   case "$BACKUP_TYPE" in
     dujiao) printf 'Dujiao-Next 发卡完整备份' ;;
     komari) printf 'Komari 探针完整备份' ;;
+    nezha) printf '哪吒 Dashboard 完整备份' ;;
     directory) printf '%s' "$CUSTOM_DIR_NAME" ;;
     mysql) printf '%s' "$MYSQL_TASK_NAME" ;;
     *) printf '未知任务' ;;
@@ -473,6 +488,12 @@ set_config_defaults() {
   KOMARI_CONTAINER="komari"
   KOMARI_DATA_DIR="/komari/data"
   KOMARI_DB_FILE="/komari/data/komari.db"
+  KOMARI_MODE="docker"
+  NEZHA_MODE="docker"
+  NEZHA_DASHBOARD_DIR="/opt/nezha/dashboard"
+  NEZHA_DATA_DIR="/opt/nezha/dashboard/data"
+  NEZHA_CONTAINER="nezha-dashboard"
+  NEZHA_SERVICE="nezha-dashboard"
   CUSTOM_DIR_NAME="自定义目录"
   CUSTOM_DIR="/var/www"
   MYSQL_TASK_NAME="MySQL 数据库"
@@ -522,6 +543,8 @@ load_config() {
   fi
   APP_DIR="$(normalize_absolute_path "$APP_DIR")"
   KOMARI_DATA_DIR="$(normalize_absolute_path "$KOMARI_DATA_DIR")"
+  NEZHA_DASHBOARD_DIR="$(normalize_absolute_path "$NEZHA_DASHBOARD_DIR")"
+  NEZHA_DATA_DIR="$(normalize_absolute_path "$NEZHA_DATA_DIR")"
   CUSTOM_DIR="$(normalize_absolute_path "$CUSTOM_DIR")"
   [[ -z "$MYSQL_SOCKET" ]] || MYSQL_SOCKET="$(normalize_absolute_path "$MYSQL_SOCKET")"
   SFTP_REMOTE_DIR="$(normalize_absolute_path "$SFTP_REMOTE_DIR")"
@@ -533,7 +556,7 @@ load_config() {
   case "$BACKUP_TYPE" in
     dujiao) set_deployment_paths ;;
     komari) set_komari_paths ;;
-    directory|mysql) ;;
+    directory|mysql|nezha) ;;
   esac
 }
 
@@ -562,6 +585,12 @@ save_config() {
     write_config_value DUJIAO_UPLOAD_DIR
     write_config_value KOMARI_CONTAINER
     write_config_value KOMARI_DATA_DIR
+    write_config_value KOMARI_MODE
+    write_config_value NEZHA_MODE
+    write_config_value NEZHA_DASHBOARD_DIR
+    write_config_value NEZHA_DATA_DIR
+    write_config_value NEZHA_CONTAINER
+    write_config_value NEZHA_SERVICE
     write_config_value CUSTOM_DIR_NAME
     write_config_value CUSTOM_DIR
     write_config_value MYSQL_TASK_NAME
@@ -652,8 +681,8 @@ valid_mysql_database_selection() {
 validate_loaded_config() {
   [[ "$CONFIG_VERSION" == "1" ]] || die "CONFIG_VERSION 配置无效。"
   case "$BACKUP_TYPE" in
-    dujiao|komari|directory|mysql) ;;
-    *) die "BACKUP_TYPE 配置必须是 dujiao、komari、directory 或 mysql。" ;;
+    dujiao|komari|directory|mysql|nezha) ;;
+    *) die "BACKUP_TYPE 配置必须是 dujiao、komari、directory、mysql 或 nezha。" ;;
   esac
   is_safe_absolute_path "$APP_DIR" || die "APP_DIR 必须是安全的绝对路径。"
   [[ "$PG_CONTAINER" =~ ^[A-Za-z0-9_.-]+$ ]] || die "PG_CONTAINER 配置无效。"
@@ -673,6 +702,15 @@ validate_loaded_config() {
   validate_uint_between "$TIMER_MINUTES" 0 59 || die "TIMER_MINUTES 配置无效。"
   validate_uint_between "$SFTP_PORT" 1 65535 || die "SFTP_PORT 配置无效。"
   case "$BACKUP_TYPE" in
+    komari)
+      [[ "$KOMARI_MODE" == docker || "$KOMARI_MODE" == binary ]] || die "KOMARI_MODE 必须是 docker 或 binary。"
+      ;;
+    nezha)
+      [[ "$NEZHA_MODE" == docker || "$NEZHA_MODE" == systemd || "$NEZHA_MODE" == openrc ]] || die "NEZHA_MODE 必须是 docker、systemd 或 openrc。"
+      is_safe_local_absolute_path "$NEZHA_DASHBOARD_DIR" || die "哪吒面板目录无效。"
+      is_safe_local_absolute_path "$NEZHA_DATA_DIR" || die "哪吒数据目录无效。"
+      [[ "$NEZHA_CONTAINER" =~ ^[A-Za-z0-9_.-]+$ && "$NEZHA_SERVICE" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "哪吒容器或服务名无效。"
+      ;;
     dujiao)
       case "$DEPLOY_MODE" in
         sqlite|postgres) ;;
@@ -728,8 +766,8 @@ normalize_absolute_path() {
 validate_oss_settings() {
   [[ -n "$OSS_ACCESS_KEY_ID" ]] || die "OSS AccessKey ID 不能为空。"
   [[ -n "$OSS_ACCESS_KEY_SECRET" ]] || die "OSS AccessKey Secret 不能为空。"
-  [[ "$OSS_REGION" =~ ^[a-z0-9-]+$ ]] || die "OSS Region ID 格式不正确，例如 cn-hangzhou。"
-  [[ "$OSS_ENDPOINT" =~ ^[A-Za-z0-9.-]+$ ]] || die "OSS Endpoint 格式不正确，不要填写 https:// 或路径。"
+  valid_oss_region "$OSS_REGION" || die "OSS Region ID 无效：$OSS_REGION；例如 cn-hongkong，不能带 oss- 前缀或填写 Endpoint。"
+  valid_oss_endpoint "$OSS_ENDPOINT" "$OSS_REGION" || die "OSS Endpoint 格式不正确或与 Region ID 不匹配，请核对 Bucket 地域。"
   [[ "$OSS_BUCKET" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || die "OSS Bucket 名称格式不正确。"
   OSS_PREFIX="$(normalize_oss_prefix "$OSS_PREFIX")"
   [[ -n "$OSS_PREFIX" ]] || die "OSS 保存目录不能为空。"
@@ -1072,6 +1110,7 @@ backup_type_label() {
   case "$BACKUP_TYPE" in
     dujiao) printf '发卡备份（Dujiao-Next）' ;;
     komari) printf '探针备份（Komari）' ;;
+    nezha) printf '探针备份（哪吒）' ;;
     directory) printf '自定义目录备份（%s）' "$CUSTOM_DIR_NAME" ;;
     mysql) printf 'MySQL 数据库备份（%s）' "$MYSQL_TASK_NAME" ;;
     *) printf '未知备份类型' ;;
@@ -1082,6 +1121,7 @@ backup_type_code_label() {
   case "$1" in
     dujiao) printf 'Dujiao-Next' ;;
     komari) printf 'Komari' ;;
+    nezha) printf '哪吒' ;;
     directory) printf '自定义目录' ;;
     mysql) printf 'MySQL' ;;
     *) printf '未知' ;;
@@ -1092,6 +1132,7 @@ archive_type_label() {
   case "$1" in
     dujiao-next-*) printf 'Dujiao-Next' ;;
     komari-*) printf 'Komari' ;;
+    nezha-*) printf '哪吒' ;;
     directory-*) printf '自定义目录' ;;
     mysql-*) printf 'MySQL' ;;
     *) printf '未知' ;;
@@ -1102,6 +1143,7 @@ archive_prefix() {
   case "$BACKUP_TYPE" in
     dujiao) printf 'dujiao-next' ;;
     komari) printf 'komari' ;;
+    nezha) printf 'nezha' ;;
     directory) printf 'directory' ;;
     mysql) printf 'mysql' ;;
     *) return 1 ;;
@@ -1323,8 +1365,9 @@ detect_komari_container() {
 
 validate_komari_deployment() {
   local actual_source
-  command -v docker >/dev/null 2>&1 || die "没有找到 Docker；请先完成 Komari Docker 部署。"
   command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 尚未安装。"
+  if [[ "$KOMARI_MODE" == docker ]]; then
+  command -v docker >/dev/null 2>&1 || die "没有找到 Docker；请重新识别 Komari 部署方式。"
   [[ "$KOMARI_CONTAINER" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Komari 容器名格式不正确。"
   docker inspect "$KOMARI_CONTAINER" >/dev/null 2>&1 || die "没有找到 Komari 容器：$KOMARI_CONTAINER"
   actual_source="$(komari_mount_source "$KOMARI_CONTAINER")" \
@@ -1332,7 +1375,9 @@ validate_komari_deployment() {
   actual_source="$(normalize_absolute_path "$actual_source")"
   [[ "$actual_source" == "$KOMARI_DATA_DIR" ]] \
     || die "Komari 数据挂载已变化：配置为 $KOMARI_DATA_DIR，容器实际为 $actual_source；请在菜单重新识别。"
-  is_safe_absolute_path "$KOMARI_DATA_DIR" || die "Komari 数据目录必须是安全的绝对路径。"
+  fi
+  is_safe_local_absolute_path "$KOMARI_DATA_DIR" || die "Komari 数据目录必须是安全的绝对路径。"
+  (CUSTOM_DIR="$KOMARI_DATA_DIR"; validate_custom_directory)
   [[ -d "$KOMARI_DATA_DIR" && ! -L "$KOMARI_DATA_DIR" ]] || die "Komari 数据目录不存在或是符号链接：$KOMARI_DATA_DIR"
   set_komari_paths
   [[ -f "$KOMARI_DB_FILE" && ! -L "$KOMARI_DB_FILE" ]] || die "没有找到 Komari SQLite 数据库：$KOMARI_DB_FILE"
@@ -1340,7 +1385,7 @@ validate_komari_deployment() {
     || die "无法读取 Komari SQLite 数据库：$KOMARI_DB_FILE"
 }
 
-choose_komari_interactive() {
+choose_komari_docker_interactive() {
   local detected container_name data_dir image running confirmed
   heading "识别 Komari 探针面板 Docker 部署"
   command -v docker >/dev/null 2>&1 || die "没有找到 Docker；请先完成 Komari Docker 部署。"
@@ -1370,11 +1415,241 @@ choose_komari_interactive() {
   prompt_yes_no confirmed "确认使用以上 Komari 数据目录" 1
   [[ "$confirmed" -eq 1 ]] || die "用户没有确认 Komari 数据目录。"
   KOMARI_CONTAINER="$container_name"
+  KOMARI_MODE="docker"
   KOMARI_DATA_DIR="$data_dir"
   set_komari_paths
   CURRENT_STEP="检查 Komari Docker 部署"
   validate_komari_deployment
   success "Komari 数据目录检查通过：$KOMARI_DATA_DIR"
+}
+
+panel_deployment_candidates() {
+  local panel="$1" id image data directory service mode="" unit
+  local -a mounted=() directories=()
+  if command -v docker >/dev/null 2>&1; then
+    while IFS= read -r id; do
+      [[ -n "$id" ]] || continue
+      image="$(docker inspect --format '{{.Config.Image}}' "$id" 2>/dev/null || true)"
+      case "$panel:$image" in
+        komari:*komari-monitor/komari*) data="$(komari_mount_source "$id" 2>/dev/null || true)" ;;
+        nezha:*nezhahq/nezha*|nezha:*naiba/nezha-dashboard*|nezha:*naibahq/nezha-dashboard*) data="$(nezha_mount_source "$id" 2>/dev/null || true)" ;;
+        *) continue ;;
+      esac
+      [[ -n "$data" && -d "$data" ]] || continue
+      mounted+=("$data")
+      directory="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id" 2>/dev/null || true)"
+      [[ -d "$directory" ]] || directory="${data%/*}"
+      directory="$(normalize_absolute_path "$directory")"
+      data="$(normalize_absolute_path "$data")"
+      id="$(docker inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##')"
+      [[ -n "$id" ]] || continue
+      printf 'docker\t%s\t%s\t%s\n' "$id" "$directory" "$data"
+    done < <(docker ps -aq 2>/dev/null)
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    while read -r unit _; do
+      case "$panel:$unit" in
+        komari:*komari*.service|nezha:*nezha*dashboard*.service) ;;
+        *) continue ;;
+      esac
+      [[ "$(systemctl show "$unit" -p LoadState --value 2>/dev/null)" == loaded ]] || continue
+      directory="$(systemctl show "$unit" -p WorkingDirectory --value 2>/dev/null || true)"
+      directory="$(normalize_absolute_path "$directory")"
+      [[ -d "$directory/data" ]] || continue
+      data="$directory/data"
+      archive_array_contains "$data" "${mounted[@]}" && continue
+      if [[ "$panel" == komari ]]; then
+        [[ -f "$data/komari.db" ]] || continue
+        mode=binary
+      else
+        [[ -f "$data/config.yaml" && -f "$data/sqlite.db" ]] || continue
+        mode=systemd
+      fi
+      directories+=("$data")
+      printf '%s\t%s\t%s\t%s\n' "$mode" "${unit%.service}" "$directory" "$data"
+    done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null)
+  fi
+  if [[ "$panel" == nezha ]] && command -v rc-service >/dev/null 2>&1 \
+    && [[ -f /etc/init.d/nezha-dashboard && -f /opt/nezha/dashboard/data/sqlite.db ]]; then
+    printf 'openrc\tnezha-dashboard\t/opt/nezha/dashboard\t/opt/nezha/dashboard/data\n'
+  fi
+  if [[ "$panel" == komari ]]; then
+    for directory in /opt/komari /komari; do
+      data="$directory/data"
+      [[ -f "$data/komari.db" ]] || continue
+      archive_array_contains "$data" "${mounted[@]}" && continue
+      archive_array_contains "$data" "${directories[@]}" && continue
+      printf 'binary\tkomari\t%s\t%s\n' "$directory" "$data"
+    done
+  fi
+}
+
+select_panel_deployment() {
+  local output_name="$1" panel="$2" choice=1 index=0 candidate
+  local -a candidates=()
+  mapfile -t candidates < <(panel_deployment_candidates "$panel" | sort -u)
+  if [[ "${#candidates[@]}" -eq 0 ]]; then
+    printf -v "$output_name" '%s' ""
+    warn "未能自动识别 $panel 面板，请手动选择部署方式和目录。"
+    return 0
+  fi
+  info "检测到以下 $panel 部署（方式 / 容器或服务 / 面板目录 / 数据目录）："
+  for candidate in "${candidates[@]}"; do
+    index="$((index + 1))"
+    printf '  %d) %s\n' "$index" "$candidate"
+  done
+  if [[ "${#candidates[@]}" -gt 1 ]]; then
+    prompt_choice choice "选择要备份的实例" 1 "${#candidates[@]}" 1 1
+  fi
+  printf -v "$output_name" '%s' "${candidates[choice - 1]}"
+}
+
+choose_komari_interactive() {
+  local detected mode target directory data choice confirmed
+  heading "识别 Komari 探针部署方式和数据目录"
+  select_panel_deployment detected komari
+  if [[ -n "$detected" ]]; then
+    IFS=$'\t' read -r mode target directory data <<< "$detected"
+    KOMARI_MODE="$mode"
+    KOMARI_CONTAINER="$target"
+    KOMARI_DATA_DIR="$data"
+  fi
+  choice=1
+  [[ "$KOMARI_MODE" != binary ]] || choice=2
+  printf '  1) Docker\n  2) 二进制 / systemd（不需要 Docker）\n'
+  prompt_choice choice "Komari 部署方式" 1 2 "$choice" 1
+  if [[ "$choice" -eq 1 ]]; then
+    choose_komari_docker_interactive
+    return
+  fi
+  KOMARI_MODE=binary
+  if [[ -z "$detected" || "${mode:-}" != binary ]]; then
+    KOMARI_DATA_DIR=/opt/komari/data
+  fi
+  prompt_text data "Komari data 目录（包含 komari.db）" "$KOMARI_DATA_DIR" 0
+  KOMARI_DATA_DIR="$(normalize_absolute_path "$data")"
+  validate_komari_deployment
+  printf '部署方式：二进制 / systemd\n数据目录：%s\n数据库：%s\n' "$KOMARI_DATA_DIR" "$KOMARI_DB_FILE"
+  prompt_yes_no confirmed "确认使用以上 Komari 数据目录" 1
+  [[ "$confirmed" -eq 1 ]] || die "用户取消了 Komari 数据目录配置。"
+  success "Komari 二进制数据目录检查通过。"
+}
+
+nezha_mount_source() {
+  local output
+  output="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/dashboard/data"}}{{println .Source}}{{end}}{{end}}' "$1" 2>/dev/null | sed '/^[[:space:]]*$/d')" || return 1
+  [[ -n "$output" && "$output" != *$'\n'* ]] || return 1
+  printf '%s' "$output"
+}
+
+validate_nezha_deployment() {
+  local actual runtime_args="" runtime_env=""
+  command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 尚未安装。"
+  [[ "$NEZHA_MODE" == docker || "$NEZHA_MODE" == systemd || "$NEZHA_MODE" == openrc ]] || die "哪吒部署方式无效。"
+  [[ "$NEZHA_CONTAINER" =~ ^[A-Za-z0-9_.-]+$ && "$NEZHA_SERVICE" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "哪吒容器或服务名无效。"
+  (CUSTOM_DIR="$NEZHA_DASHBOARD_DIR"; validate_custom_directory)
+  (CUSTOM_DIR="$NEZHA_DATA_DIR"; validate_custom_directory)
+  [[ -f "$NEZHA_DATA_DIR/config.yaml" && -f "$NEZHA_DATA_DIR/sqlite.db" ]] \
+    || die "哪吒 data 目录必须包含 config.yaml 和 sqlite.db：$NEZHA_DATA_DIR"
+  case "$NEZHA_MODE" in
+    docker)
+      command -v docker >/dev/null 2>&1 || die "没有找到 Docker。"
+      actual="$(nezha_mount_source "$NEZHA_CONTAINER")" || die "哪吒容器必须唯一挂载 /dashboard/data。"
+      [[ "$(normalize_absolute_path "$actual")" == "$NEZHA_DATA_DIR" ]] || die "哪吒容器的数据挂载已变化，请重新识别。"
+      # Other mounts may contain a custom database, config, TLS or TSDB files.
+      actual="$(docker inspect --format '{{range .Mounts}}{{if ne .Destination "/dashboard/data"}}{{println .Destination}}{{end}}{{end}}' "$NEZHA_CONTAINER")"
+      [[ -z "$actual" ]] || die "哪吒容器含额外挂载，需先另行备份并核对：$actual"
+      runtime_args="$(docker inspect --format '{{range .Config.Entrypoint}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' "$NEZHA_CONTAINER")"
+      runtime_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NEZHA_CONTAINER")"
+      ;;
+    systemd)
+      command -v systemctl >/dev/null 2>&1 || die "没有找到 systemctl。"
+      [[ "$(systemctl show "$NEZHA_SERVICE" -p LoadState --value)" == loaded ]] || die "没有找到哪吒 systemd 服务：$NEZHA_SERVICE"
+      actual="$(systemctl show "$NEZHA_SERVICE" -p WorkingDirectory --value)"
+      [[ "$(normalize_absolute_path "$actual")" == "$NEZHA_DASHBOARD_DIR" ]] || die "哪吒服务 WorkingDirectory 与面板目录不同，请重新识别。"
+      runtime_args="$(systemctl show "$NEZHA_SERVICE" -p ExecStart --value)"
+      runtime_env="$(systemctl show "$NEZHA_SERVICE" -p Environment --value)"
+      ;;
+    openrc)
+      command -v rc-service >/dev/null 2>&1 || die "没有找到 rc-service。"
+      [[ -f "/etc/init.d/$NEZHA_SERVICE" ]] || die "没有找到哪吒 OpenRC 服务。"
+      actual="$(sed -nE 's/^directory=["\x27]?([^"\x27]+)["\x27]?$/\1/p' "/etc/init.d/$NEZHA_SERVICE")"
+      [[ -z "$actual" || "$(normalize_absolute_path "$actual")" == "$NEZHA_DASHBOARD_DIR" ]] || die "哪吒 OpenRC 工作目录与面板目录不同，请重新识别。"
+      runtime_args="$(sed -nE 's/^command_args=(.*)/\1/p' "/etc/init.d/$NEZHA_SERVICE" | tr -d '\"\047')"
+      ;;
+  esac
+  # Custom -c / -db flags may point to a different live database even when old
+  # default files still exist. Refuse rather than back up those stale defaults.
+  if [[ "$runtime_args" =~ (^|[[:space:]])--?(c|db)(=|[[:space:]]) ]]; then
+    die "哪吒使用自定义 -c/-db 启动参数，请先将配置和数据库统一到标准 data 目录并去掉参数，或另行备份实际路径。"
+  fi
+  [[ "$runtime_env" != *NZ_TSDB_DATAPATH=* && "$runtime_env" != *NZ_HTTPS_TLSCERTPATH=* && "$runtime_env" != *NZ_HTTPS_TLSKEYPATH=* ]] \
+    || die "哪吒通过环境变量配置 TSDB 或证书路径，请先核对实际路径并写入 data/config.yaml，避免遗漏。"
+  # The standard layout is supported; refuse external paths instead of silently
+  # omitting them. They must be backed up separately as the official guide says.
+  actual="$(sed -nE 's/^[[:space:]]*(database|database_path|config|config_path|data_path|tls_cert_path|tls_key_path):[[:space:]]*(.*)/\2/p' "$NEZHA_DATA_DIR/config.yaml" | sed -E 's/[[:space:]]+#.*$//; s/["\x27]//g; s/[[:space:]]+$//')"
+  while IFS= read -r actual; do
+    [[ -n "$actual" ]] || continue
+    [[ "$actual" != *'/../'* && "$actual" != *'/..' ]] || die "哪吒配置存储路径含有 ..，无法确认完整备份范围。"
+    case "$actual" in
+      data|data/*|./data|./data/*) ;;
+      /*)
+        if [[ "$NEZHA_MODE" == docker ]]; then
+          [[ "$actual" == /dashboard/data/* ]] || die "哪吒配置引用 data 外部路径，需另行备份：$actual"
+        else
+          [[ "$actual" == "$NEZHA_DATA_DIR/"* ]] || die "哪吒配置引用 data 外部路径，需另行备份：$actual"
+        fi
+        ;;
+      *) die "哪吒配置含自定义存储或证书路径，需另行核对备份范围：$actual" ;;
+    esac
+  done <<< "$actual"
+}
+
+choose_nezha_interactive() {
+  local detected mode target directory data choice=1 confirmed
+  heading "识别哪吒 Dashboard 部署方式和备份目录"
+  select_panel_deployment detected nezha
+  if [[ -n "$detected" ]]; then
+    IFS=$'\t' read -r mode target directory data <<< "$detected"
+    NEZHA_MODE="$mode"
+    NEZHA_DASHBOARD_DIR="$directory"
+    NEZHA_DATA_DIR="$data"
+    if [[ "$mode" == docker ]]; then NEZHA_CONTAINER="$target"; else NEZHA_SERVICE="$target"; fi
+  fi
+  case "$NEZHA_MODE" in systemd) choice=2;; openrc) choice=3;; esac
+  printf '  1) Docker\n  2) 独立安装 / systemd\n  3) 独立安装 / OpenRC\n'
+  prompt_choice choice "哪吒部署方式" 1 3 "$choice" 1
+  case "$choice" in
+    1)
+      NEZHA_MODE=docker
+      prompt_text target "哪吒 Dashboard 容器名" "$NEZHA_CONTAINER" 0
+      NEZHA_CONTAINER="$target"
+      data="$(nezha_mount_source "$target")" || die "无法识别哪吒容器的 /dashboard/data 挂载。"
+      NEZHA_DATA_DIR="$(normalize_absolute_path "$data")"
+      ;;
+    2) NEZHA_MODE=systemd ;;
+    3) NEZHA_MODE=openrc ;;
+  esac
+  if [[ "$NEZHA_MODE" != docker ]]; then
+    prompt_text target "哪吒 Dashboard 服务名" "$NEZHA_SERVICE" 0
+    NEZHA_SERVICE="$target"
+    if [[ "$NEZHA_MODE" == systemd ]]; then
+      directory="$(systemctl show "$target" -p WorkingDirectory --value 2>/dev/null || true)"
+      [[ ! -d "$directory" ]] || NEZHA_DASHBOARD_DIR="$directory"
+    fi
+  fi
+  prompt_text directory "哪吒面板目录（包含 data、Compose 或 app）" "$NEZHA_DASHBOARD_DIR" 0
+  NEZHA_DASHBOARD_DIR="$(normalize_absolute_path "$directory")"
+  if [[ "$NEZHA_MODE" != docker ]]; then
+    prompt_text data "哪吒 data 目录" "$NEZHA_DASHBOARD_DIR/data" 0
+    NEZHA_DATA_DIR="$(normalize_absolute_path "$data")"
+  fi
+  validate_nezha_deployment
+  printf '\n部署方式：%s\n面板目录：%s\n实际数据：%s\n' "$NEZHA_MODE" "$NEZHA_DASHBOARD_DIR" "$NEZHA_DATA_DIR"
+  warn "按官方整目录备份方法，每轮会暂停 Dashboard，复制完整 data（含 TSDB）和面板文件后立即启动；Agent 不会停止。外部反向代理和证书需另行备份。"
+  prompt_yes_no confirmed "确认备份范围，并允许每轮备份短暂暂停哪吒面板" 1
+  [[ "$confirmed" -eq 1 ]] || die "用户取消了哪吒备份配置。"
+  success "哪吒备份源检查通过。"
 }
 
 validate_custom_directory() {
@@ -1802,18 +2077,21 @@ choose_backup_type_interactive() {
     komari) default_choice=2 ;;
     directory) default_choice=3 ;;
     mysql) default_choice=4 ;;
+    nezha) default_choice=5 ;;
   esac
   heading "选择要备份的任务类型"
   printf '  1) 发卡备份：Dujiao-Next（数据库、上传文件和配置）\n'
-  printf '  2) 探针备份：Komari（Docker /app/data 完整数据）\n'
+  printf '  2) 探针备份：Komari（识别 Docker/二进制，SQLite 一致性快照）\n'
   printf '  3) 自定义目录：备份任意指定目录的全部普通文件\n'
   printf '  4) MySQL 数据库：自动扫描本机/容器并执行一致性逻辑备份\n'
-  prompt_choice choice "请选择" 1 4 "$default_choice" 1
+  printf '  5) 探针备份：哪吒（识别 Docker/systemd/OpenRC，暂停面板后完整备份）\n'
+  prompt_choice choice "请选择" 1 5 "$default_choice" 1
   case "$choice" in
     1) BACKUP_TYPE="dujiao"; choose_deployment_interactive ;;
     2) BACKUP_TYPE="komari"; choose_komari_interactive ;;
     3) BACKUP_TYPE="directory"; choose_custom_directory_interactive ;;
     4) BACKUP_TYPE="mysql"; choose_mysql_interactive ;;
+    5) BACKUP_TYPE="nezha"; choose_nezha_interactive ;;
   esac
 }
 
@@ -1821,6 +2099,7 @@ configure_current_backup_source_interactive() {
   case "$BACKUP_TYPE" in
     dujiao) choose_deployment_interactive ;;
     komari) choose_komari_interactive ;;
+    nezha) choose_nezha_interactive ;;
     directory) choose_custom_directory_interactive ;;
     mysql) choose_mysql_interactive ;;
     *) die "未知备份类型：$BACKUP_TYPE" ;;
@@ -1831,6 +2110,7 @@ validate_backup_source() {
   case "$BACKUP_TYPE" in
     dujiao) validate_deployment ;;
     komari) validate_komari_deployment ;;
+    nezha) validate_nezha_deployment ;;
     directory) validate_custom_directory ;;
     mysql) validate_mysql_source ;;
     *) die "未知备份类型：$BACKUP_TYPE" ;;
@@ -1895,15 +2175,38 @@ prompt_oss_access_key_secret() {
   OSS_ACCESS_KEY_SECRET="$value"
 }
 
+valid_oss_region() {
+  # https://help.aliyun.com/zh/oss/user-guide/regions-and-endpoints
+  # Keep explicit region IDs so a plausible typo cannot reach the next prompt.
+  case "$1" in
+    cn-hangzhou|cn-shanghai|cn-qingdao|cn-beijing|cn-zhangjiakou|cn-huhehaote|cn-wulanchabu|cn-shenzhen|cn-heyuan|cn-guangzhou|cn-chengdu|cn-hongkong|cn-wuhan-lr|cn-zhongwei|cn-north-2-gov-1|cn-hzfinance|cn-hzjbp-a|cn-hzjbp-b|cn-szfinance|cn-shenzhen-finance-1|cn-shanghai-finance-1|cn-beijing-finance-1|us-west-1|us-east-1|ap-southeast-1|ap-southeast-3|ap-southeast-5|ap-southeast-6|ap-southeast-7|ap-southeast-8|ap-northeast-1|ap-northeast-2|eu-central-1|eu-west-1|eu-west-2|me-east-1|sa-east-1|na-south-1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+valid_oss_endpoint() {
+  local endpoint="$1" region="$2" endpoint_region
+  [[ "$endpoint" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  if [[ "$endpoint" =~ ^oss-(.+)[.]aliyuncs[.]com$ ]]; then
+    endpoint_region="${BASH_REMATCH[1]}"
+    endpoint_region="${endpoint_region%-internal}"
+    endpoint_region="${endpoint_region%-pub}"
+    [[ "$endpoint_region" == "$region" ]] || return 1
+  fi
+}
+
 prompt_oss_region() {
   local value
   while true; do
     prompt_text value "Region ID，例如 cn-hangzhou" "$OSS_REGION" 1
-    if [[ "$value" =~ ^[a-z0-9-]+$ ]]; then
+    if valid_oss_region "$value"; then
+      if [[ "$OSS_ENDPOINT" == "oss-$OSS_REGION.aliyuncs.com" ]]; then
+        OSS_ENDPOINT="oss-$value.aliyuncs.com"
+      fi
       OSS_REGION="$value"
       break
     fi
-    warn "Region ID 格式不正确。"
+    warn "Region ID 不在阿里云 OSS 官方地域列表中。请填写 cn-hongkong 等地域 ID，不能带 oss- 前缀、域名或 URL。"
   done
 }
 
@@ -1914,11 +2217,11 @@ prompt_oss_endpoint() {
     prompt_text value "公网 Endpoint（不要写 https://）" "$OSS_ENDPOINT" 1
     value="${value#https://}"
     value="${value#http://}"
-    if [[ "$value" =~ ^[A-Za-z0-9.-]+$ ]]; then
+    if valid_oss_endpoint "$value" "$OSS_REGION"; then
       OSS_ENDPOINT="$value"
       break
     fi
-    warn "Endpoint 格式不正确。"
+    warn "Endpoint 格式不正确或与 Region ID 不匹配；当前地域应使用 oss-$OSS_REGION.aliyuncs.com。"
   done
 }
 
@@ -2396,7 +2699,7 @@ valid_archive_name() {
 }
 
 valid_supported_archive_name() {
-  [[ "$1" =~ ^(dujiao-next|komari|directory|mysql)-[0-9]{8}-[0-9]{6}[.]tar$ ]]
+  [[ "$1" =~ ^(dujiao-next|komari|directory|mysql|nezha)-[0-9]{8}-[0-9]{6}[.]tar$ ]]
 }
 
 archive_marker() {
@@ -2555,13 +2858,17 @@ create_komari_archive() {
   tar -tzf "$work/data.tar.gz" >/dev/null
   database_size="$(stat -c %s "$work/data/komari.db")"
   data_files="$(find "$work/data" -xdev -type f | wc -l | tr -d ' ')"
-  app_image="$(docker inspect --format '{{.Config.Image}}' "$KOMARI_CONTAINER" 2>/dev/null || printf 'unknown')"
+  app_image=binary
+  if [[ "$KOMARI_MODE" == docker ]]; then
+    app_image="$(docker inspect --format '{{.Config.Image}}' "$KOMARI_CONTAINER" 2>/dev/null || printf 'unknown')"
+  fi
   {
     printf 'backup_manager_version=%s\n' "$VERSION"
     printf 'backup_format=1\n'
     printf 'created_at=%s\n' "$(now)"
     printf 'hostname=%s\n' "$(hostname)"
     printf 'application=komari\n'
+    printf 'deployment_mode=%s\n' "$KOMARI_MODE"
     printf 'container_name=%s\n' "$KOMARI_CONTAINER"
     printf 'container_data_path=/app/data\n'
     printf 'host_data_path=%s\n' "$KOMARI_DATA_DIR"
@@ -2585,6 +2892,141 @@ create_komari_archive() {
   ACTIVE_PARTIAL=""
   CREATED_ARCHIVE="$archive_path"
   success "Komari 本地完整备份已生成：$archive_path（$(stat -c %s "$archive_path") 字节）"
+}
+
+resume_nezha_dashboard() {
+  [[ -n "$NEZHA_RESUME_MODE" ]] || return 0
+  info "启动备份前正在运行的哪吒面板：$NEZHA_RESUME_TARGET"
+  case "$NEZHA_RESUME_MODE" in
+    docker)
+      docker start "$NEZHA_RESUME_TARGET" >/dev/null || return 1
+      [[ "$(docker inspect --format '{{.State.Running}}' "$NEZHA_RESUME_TARGET")" == true ]] || return 1
+      ;;
+    systemd)
+      systemctl start "$NEZHA_RESUME_TARGET" || return 1
+      systemctl is-active --quiet "$NEZHA_RESUME_TARGET" || return 1
+      ;;
+    openrc)
+      rc-service "$NEZHA_RESUME_TARGET" start || return 1
+      rc-service "$NEZHA_RESUME_TARGET" status >/dev/null || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  NEZHA_RESUME_MODE=""
+  NEZHA_RESUME_TARGET=""
+}
+
+pause_nezha_dashboard() {
+  local state target
+  CURRENT_STEP="暂停哪吒 Dashboard 以生成完整一致性备份"
+  case "$NEZHA_MODE" in
+    docker)
+      target="$(docker inspect --format '{{.Id}}' "$NEZHA_CONTAINER")"
+      [[ -n "$target" ]] || die "无法读取哪吒容器 ID。"
+      state="$(docker inspect --format '{{.State.Paused}}' "$target")"
+      [[ "$state" == false ]] || die "哪吒容器处于暂停状态，请先解除暂停后再备份。"
+      state="$(docker inspect --format '{{.State.Running}}' "$target")"
+      [[ "$state" == true || "$state" == false ]] || die "无法确认哪吒容器运行状态。"
+      if [[ "$state" == true ]]; then
+        NEZHA_RESUME_MODE=docker
+        NEZHA_RESUME_TARGET="$target"
+        docker stop --time 60 "$target" >/dev/null
+      fi
+      [[ "$(docker inspect --format '{{.State.Running}}' "$target")" == false ]] || die "哪吒容器没有成功停止。"
+      ;;
+    systemd)
+      state="$(systemctl show "$NEZHA_SERVICE" -p ActiveState --value)"
+      case "$state" in
+        active)
+          NEZHA_RESUME_MODE=systemd
+          NEZHA_RESUME_TARGET="$NEZHA_SERVICE"
+          systemctl stop "$NEZHA_SERVICE"
+          ;;
+        inactive|failed) ;;
+        *) die "哪吒服务正处于 $state 状态，无法安全暂停备份。" ;;
+      esac
+      state="$(systemctl show "$NEZHA_SERVICE" -p ActiveState --value)"
+      [[ "$state" == inactive || "$state" == failed ]] || die "哪吒服务没有成功停止。"
+      ;;
+    openrc)
+      if rc-service "$NEZHA_SERVICE" status >/dev/null; then
+        NEZHA_RESUME_MODE=openrc
+        NEZHA_RESUME_TARGET="$NEZHA_SERVICE"
+        rc-service "$NEZHA_SERVICE" stop
+      else
+        state="$?"
+        [[ "$state" -eq 3 ]] || die "无法确认哪吒 OpenRC 服务状态（退出码 $state）。"
+      fi
+      if rc-service "$NEZHA_SERVICE" status >/dev/null; then
+        die "哪吒 OpenRC 服务没有成功停止。"
+      else
+        [[ "$?" -eq 3 ]] || die "无法确认哪吒 OpenRC 服务已停止。"
+      fi
+      ;;
+  esac
+}
+
+create_nezha_archive() {
+  local stamp archive_name archive_path work partial service_file="" app_image="binary"
+  CURRENT_STEP="创建哪吒完整备份"
+  stamp="$(date +%Y%m%d-%H%M%S)"
+  archive_name="nezha-$stamp.tar"
+  archive_path="$BACKUP_DIR/$archive_name"
+  while [[ -e "$archive_path" ]]; do
+    sleep 1
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    archive_name="nezha-$stamp.tar"
+    archive_path="$BACKUP_DIR/$archive_name"
+  done
+  work="$(mktemp -d "$TMP_DIR/backup-nezha-$stamp.XXXXXX")"
+  register_temp "$work"
+  install -d -m 0700 "$work/dashboard"
+  partial="$BACKUP_DIR/.$archive_name.partial"
+  ACTIVE_PARTIAL="$partial"
+  if [[ "$NEZHA_MODE" == docker ]]; then
+    app_image="$(docker inspect --format '{{.Config.Image}}' "$NEZHA_CONTAINER")"
+  elif [[ "$NEZHA_MODE" == systemd ]]; then
+    service_file="$(systemctl show "$NEZHA_SERVICE" -p FragmentPath --value)"
+  else
+    service_file="/etc/init.d/$NEZHA_SERVICE"
+  fi
+  info "开始创建哪吒完整备份：$archive_name"
+  pause_nezha_dashboard
+  # Recheck after stopping, and retain WAL/journal/TSDB files together. Nothing
+  # is read from a live database or from an old container mount.
+  CURRENT_STEP="复制已停止的哪吒面板和完整 data 目录"
+  validate_nezha_deployment
+  tar -C "$NEZHA_DASHBOARD_DIR" --exclude='./data' -cf - -- . | tar -C "$work/dashboard" -xf -
+  install -d -m 0700 "$work/dashboard/data"
+  tar -C "$NEZHA_DATA_DIR" -cf - -- . | tar -C "$work/dashboard/data" -xf -
+  chmod --reference="$NEZHA_DASHBOARD_DIR" "$work/dashboard"
+  chown --reference="$NEZHA_DASHBOARD_DIR" "$work/dashboard"
+  chmod --reference="$NEZHA_DATA_DIR" "$work/dashboard/data"
+  chown --reference="$NEZHA_DATA_DIR" "$work/dashboard/data"
+  if [[ -n "$service_file" ]]; then
+    [[ -f "$service_file" ]] || die "无法读取哪吒服务定义：$service_file"
+    cp -L -- "$service_file" "$work/dashboard/backup-service.txt"
+  fi
+  CURRENT_STEP="恢复哪吒 Dashboard 运行"
+  resume_nezha_dashboard || die "哪吒面板启动失败；请检查服务日志并手动启动。"
+  CURRENT_STEP="校验哪吒已复制的 SQLite 数据库（含 WAL）"
+  [[ "$(sqlite3 "$work/dashboard/data/sqlite.db" 'PRAGMA quick_check;')" == ok ]] || die "哪吒 SQLite 数据库完整性校验失败。"
+  tar -C "$work" -czf "$work/dashboard.tar.gz" -- dashboard
+  {
+    printf 'backup_manager_version=%s\nbackup_format=1\napplication=nezha\n' "$VERSION"
+    printf 'created_at=%s\nhostname=%s\n' "$(now)" "$(hostname)"
+    printf 'deployment_mode=%s\nsource_directory=%s\nhost_data_path=%s\n' "$NEZHA_MODE" "$NEZHA_DASHBOARD_DIR" "$NEZHA_DATA_DIR"
+    printf 'container_name=%s\nservice_name=%s\napp_image=%s\n' "$NEZHA_CONTAINER" "$NEZHA_SERVICE" "$app_image"
+    printf 'payload=dashboard.tar.gz\nconsistency=stopped-dashboard\ntsdb=included-if-inside-data\n'
+    printf 'external_dependencies=reverse-proxy-and-external-certificates-require-separate-backup\n'
+  } > "$work/manifest.txt"
+  (cd "$work"; sha256sum dashboard.tar.gz manifest.txt > SHA256SUMS; sha256sum -c SHA256SUMS >/dev/null)
+  tar -C "$work" -cf "$partial" dashboard.tar.gz manifest.txt SHA256SUMS
+  chmod 0600 "$partial"
+  mv -f -- "$partial" "$archive_path"
+  ACTIVE_PARTIAL=""
+  CREATED_ARCHIVE="$archive_path"
+  success "哪吒本地完整备份已生成：$archive_path"
 }
 
 create_directory_archive() {
@@ -2614,7 +3056,15 @@ create_directory_archive() {
   file_count="$(find -P "$CUSTOM_DIR" -type f | wc -l | tr -d ' ')"
   source_bytes="$(du -sb -- "$CUSTOM_DIR" | awk '{print $1}')"
   CURRENT_STEP="打包自定义目录 $CUSTOM_DIR"
-  tar -C "$CUSTOM_DIR" -czf "$work/directory.tar.gz" -- .
+  if tar -C "$CUSTOM_DIR" -czf "$work/directory.tar.gz" -- .; then
+    :
+  else
+    local tar_rc="$?"
+    if [[ "$tar_rc" -eq 1 ]]; then
+      die "源目录在打包期间发生变化，未生成有效备份。若目录属于哪吒，请在配置中心选择 5) 哪吒备份；其他业务请暂停写入后重试。"
+    fi
+    die "打包自定义目录失败（tar 退出码 $tar_rc）：$CUSTOM_DIR"
+  fi
   tar -tzf "$work/directory.tar.gz" >/dev/null
   validate_tar_member_types "$work/directory.tar.gz" gzip "-d" \
     || die "自定义目录归档中出现符号链接或特殊文件。"
@@ -2745,6 +3195,7 @@ create_archive() {
   case "$BACKUP_TYPE" in
     dujiao) create_dujiao_archive ;;
     komari) create_komari_archive ;;
+    nezha) create_nezha_archive ;;
     directory) create_directory_archive ;;
     mysql) create_mysql_archive ;;
     *) die "未知备份类型：$BACKUP_TYPE" ;;
@@ -3011,6 +3462,7 @@ backup_command() {
   case "$BACKUP_TYPE" in
     dujiao) info "Dujiao 部署模式：$DEPLOY_MODE" ;;
     directory) info "自定义源目录：$CUSTOM_DIR" ;;
+    nezha) info "哪吒部署：$NEZHA_MODE；数据目录：$NEZHA_DATA_DIR" ;;
     mysql) info "MySQL 范围：$(mysql_database_mode_label)" ;;
   esac
   CURRENT_STEP="检查备份前环境"
@@ -3089,6 +3541,13 @@ validate_inner_tar_paths() {
       directory)
         printf '%s\n' "$member" >> "$normalized_listing"
         ;;
+      nezha-dashboard)
+        [[ "$member" == dashboard || "$member" == dashboard/ || "$member" == dashboard/* ]] || return 1
+        case "$member" in
+          dashboard/data/sqlite.db) komari_db_count="$((komari_db_count + 1))" ;;
+          dashboard/data/config.yaml) config_count="$((config_count + 1))" ;;
+        esac
+        ;;
       komari-data)
         [[ "$member" == "data" || "$member" == "data/" || "$member" == data/* ]] || return 1
         case "$member" in
@@ -3107,6 +3566,8 @@ validate_inner_tar_paths() {
       && "$count" -eq "$((config_count + env_count + compose_count))" ]]
   elif [[ "$kind" == "komari-data" ]]; then
     [[ "$count" -gt 1 && "$komari_db_count" -eq 1 ]]
+  elif [[ "$kind" == nezha-dashboard ]]; then
+    [[ "$komari_db_count" -eq 1 && "$config_count" -eq 1 ]]
   else
     [[ "$count" -gt 0 ]]
   fi
@@ -3232,6 +3693,7 @@ verify_komari_archive_file() {
 
 verify_directory_archive_file() {
   local archive="$1"
+  local application="${2:-custom-directory}" payload="${3:-directory.tar.gz}" kind="${4:-directory}"
   local work member payload_found=0 manifest_found=0 checksums_found=0
   local expected checksum_name
   local -a members checksum_files expected_checksum_files
@@ -3244,7 +3706,7 @@ verify_directory_archive_file() {
   [[ "${#members[@]}" -eq 3 ]] || die "自定义目录备份应包含 3 个文件，实际为 ${#members[@]} 个。"
   for member in "${members[@]}"; do
     case "$member" in
-      directory.tar.gz) payload_found="$((payload_found + 1))" ;;
+      "$payload") payload_found="$((payload_found + 1))" ;;
       manifest.txt) manifest_found="$((manifest_found + 1))" ;;
       SHA256SUMS) checksums_found="$((checksums_found + 1))" ;;
       *) die "自定义目录备份包含异常文件：$member" ;;
@@ -3253,7 +3715,7 @@ verify_directory_archive_file() {
   [[ "$payload_found" -eq 1 && "$manifest_found" -eq 1 && "$checksums_found" -eq 1 ]] \
     || die "自定义目录备份内的固定文件必须各出现一次。"
   tar --no-same-owner --no-same-permissions -xf "$archive" -C "$work"
-  expected_checksum_files=(directory.tar.gz manifest.txt)
+  expected_checksum_files=("$payload" manifest.txt)
   if grep -Eqv '^[0-9a-fA-F]{64} [ *][A-Za-z0-9._-]+$' "$work/SHA256SUMS"; then
     die "自定义目录 SHA256SUMS 格式不安全或不受支持。"
   fi
@@ -3266,13 +3728,18 @@ verify_directory_archive_file() {
     archive_array_contains "$checksum_name" "${expected_checksum_files[@]}" || die "SHA256SUMS 含有异常文件：$checksum_name"
   done
   (cd "$work" && sha256sum -c SHA256SUMS)
-  grep -qx 'application=custom-directory' "$work/manifest.txt" || die "manifest 缺少自定义目录类型标记。"
+  grep -qx "application=$application" "$work/manifest.txt" || die "manifest 缺少正确的备份类型标记。"
   grep -qx 'backup_format=1' "$work/manifest.txt" || die "自定义目录备份格式不受支持。"
-  validate_tar_member_types "$work/directory.tar.gz" gzip "-d" \
-    || die "directory.tar.gz 含有符号链接或特殊文件。"
-  validate_inner_tar_paths "$work/directory.tar.gz" directory \
-    || die "directory.tar.gz 含有不安全路径。"
-  success "自定义目录备份包完整性校验通过：$archive"
+  validate_tar_member_types "$work/$payload" gzip "-d" \
+    || die "$payload 含有符号链接或特殊文件。"
+  validate_inner_tar_paths "$work/$payload" "$kind" \
+    || die "$payload 含有不安全路径或缺少必要数据文件。"
+  if [[ "$application" == nezha ]]; then
+    install -d -m 0700 "$work/extracted"
+    tar --no-same-owner --no-same-permissions -xzf "$work/$payload" -C "$work/extracted"
+    [[ "$(sqlite3 "$work/extracted/dashboard/data/sqlite.db" 'PRAGMA quick_check;')" == ok ]] || die "哪吒 SQLite 数据库完整性校验失败。"
+  fi
+  success "备份包完整性校验通过：$archive"
 }
 
 verify_mysql_archive_file() {
@@ -3328,10 +3795,13 @@ verify_archive_file() {
   case "$name" in
     dujiao-next-*) verify_dujiao_archive_file "$archive" ;;
     komari-*) verify_komari_archive_file "$archive" ;;
+    nezha-*) verify_directory_archive_file "$archive" nezha dashboard.tar.gz nezha-dashboard ;;
     directory-*) verify_directory_archive_file "$archive" ;;
     mysql-*) verify_mysql_archive_file "$archive" ;;
     *)
-      if tar -tf "$archive" | grep -qx 'data.tar.gz'; then
+      if tar -tf "$archive" | grep -qx 'dashboard.tar.gz'; then
+        verify_directory_archive_file "$archive" nezha dashboard.tar.gz nezha-dashboard
+      elif tar -tf "$archive" | grep -qx 'data.tar.gz'; then
         verify_komari_archive_file "$archive"
       elif tar -tf "$archive" | grep -Eqx 'database[.](sqlite|dump)'; then
         verify_dujiao_archive_file "$archive"
@@ -3429,6 +3899,7 @@ show_archive_history() {
   find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type f \
     \( -name 'dujiao-next-????????-??????.tar' \
       -o -name 'komari-????????-??????.tar' \
+      -o -name 'nezha-????????-??????.tar' \
       -o -name 'directory-????????-??????.tar' \
       -o -name 'mysql-????????-??????.tar' \) \
     -printf '%T@\t%TY-%Tm-%Td %TH:%TM:%TS\t%s\t%f\n' | sort -nr > "$listing"
@@ -3483,7 +3954,7 @@ list_remote_backups() {
   if [[ "$SFTP_ENABLED" -eq 1 ]]; then
     heading "SFTP 归档历史：$(sftp_destination_id)"
     validate_sftp_settings
-    sftp_ssh "for p in dujiao-next komari directory mysql; do for f in '$SFTP_REMOTE_DIR'/\$p-????????-??????.tar; do if test -f \"\$f\"; then stat -c '%y  %s  %n' \"\$f\" || exit; fi; done; done; exit 0" \
+    sftp_ssh "for p in dujiao-next komari directory mysql nezha; do for f in '$SFTP_REMOTE_DIR'/\$p-????????-??????.tar; do if test -f \"\$f\"; then stat -c '%y  %s  %n' \"\$f\" || exit; fi; done; done; exit 0" \
       | sort -r
   fi
   if [[ "$OSS_ENABLED" -eq 0 && "$SFTP_ENABLED" -eq 0 ]]; then
@@ -3526,10 +3997,23 @@ print_backup_source_details() {
       ;;
     komari)
       printf '任务名称       : Komari 探针完整备份\n'
-      printf 'Docker 容器    : %s\n' "$KOMARI_CONTAINER"
+      printf '部署方式       : %s\n' "$KOMARI_MODE"
+      [[ "$KOMARI_MODE" != docker ]] || printf 'Docker 容器    : %s\n' "$KOMARI_CONTAINER"
       printf '宿主机数据     : %s\n' "$KOMARI_DATA_DIR"
       printf '容器内挂载     : /app/data\n'
       printf 'SQLite 数据库  : %s\n' "$KOMARI_DB_FILE"
+      ;;
+    nezha)
+      printf '任务名称       : 哪吒 Dashboard 完整备份\n'
+      printf '部署方式       : %s\n' "$NEZHA_MODE"
+      printf '面板目录       : %s\n' "$NEZHA_DASHBOARD_DIR"
+      printf '实际 data 目录 : %s\n' "$NEZHA_DATA_DIR"
+      if [[ "$NEZHA_MODE" == docker ]]; then
+        printf 'Docker 容器    : %s\n' "$NEZHA_CONTAINER"
+      else
+        printf '面板服务       : %s\n' "$NEZHA_SERVICE"
+      fi
+      printf '一致性策略     : 暂停面板，复制完整 data（含 TSDB），立即恢复原运行状态\n'
       ;;
     directory)
       printf '任务名称       : %s\n' "$CUSTOM_DIR_NAME"
@@ -4241,7 +4725,13 @@ install_command() {
   CURRENT_STEP="测试已启用的远端目标"
   test_targets_command
   prompt_yes_no run_now "是否现在立即生成第一份完整备份" 1
-  [[ "$run_now" -eq 0 ]] || "$INSTALLED_SCRIPT" backup
+  if [[ "$run_now" -eq 1 ]]; then
+    CURRENT_STEP="生成安装后的第一份完整备份"
+    if ! "$INSTALLED_SCRIPT" backup; then
+      warn "管理器和配置已安装，但首次备份失败；请按上面的具体原因修正数据源后执行 dujiao-backup backup。"
+      return 1
+    fi
+  fi
   heading "安装成功"
   success "$PROGRAM_NAME v$VERSION 已安装并检查完成。"
   printf '管理菜单：%s\n' "$COMMAND_LINK"
@@ -4263,6 +4753,12 @@ configure_command() {
 self_test() {
   local result
   set_config_defaults
+  valid_oss_region cn-hongkong
+  ! valid_oss_region oss-cn-hongkong
+  ! valid_oss_region cn-honkgong
+  valid_oss_endpoint oss-cn-hongkong.aliyuncs.com cn-hongkong
+  ! valid_oss_endpoint oss-cn-hangzhou.aliyuncs.com cn-hongkong
+  valid_supported_archive_name nezha-20261203-123456.tar
   BACKUP_TYPE="dujiao"
   DEPLOY_MODE="sqlite"
   APP_DIR="/__dujiao_backup_self_test__"
