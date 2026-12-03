@@ -1386,17 +1386,18 @@ validate_komari_deployment() {
 }
 
 choose_komari_docker_interactive() {
-  local detected container_name data_dir image running confirmed
+  local detected container_name data_dir image running confirmed required=1
   heading "识别 Komari 探针面板 Docker 部署"
   command -v docker >/dev/null 2>&1 || die "没有找到 Docker；请先完成 Komari Docker 部署。"
   detected="$(detect_komari_container 2>/dev/null || true)"
   if [[ -n "$detected" ]]; then
     info "已自动识别 Komari 容器：$detected"
+    required=0
   else
     warn "未能唯一自动识别 Komari 容器，请手工确认容器名。"
     detected="$KOMARI_CONTAINER"
   fi
-  prompt_text container_name "Komari 容器名" "$detected" 1
+  prompt_text container_name "Komari 容器名" "$detected" "$required"
   [[ "$container_name" =~ ^[A-Za-z0-9_.-]+$ ]] || die "Komari 容器名格式不正确。"
   docker inspect "$container_name" >/dev/null 2>&1 || die "没有找到容器：$container_name"
   data_dir="$(komari_mount_source "$container_name")" \
@@ -1441,10 +1442,10 @@ panel_deployment_candidates() {
       [[ -d "$directory" ]] || directory="${data%/*}"
       directory="$(normalize_absolute_path "$directory")"
       data="$(normalize_absolute_path "$data")"
-      id="$(docker inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##')"
+      id="$(docker inspect --format '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##' || true)"
       [[ -n "$id" ]] || continue
       printf 'docker\t%s\t%s\t%s\n' "$id" "$directory" "$data"
-    done < <(docker ps -aq 2>/dev/null)
+    done < <(docker ps -aq 2>/dev/null || true)
   fi
   if command -v systemctl >/dev/null 2>&1; then
     while read -r unit _; do
@@ -1467,7 +1468,7 @@ panel_deployment_candidates() {
       fi
       directories+=("$data")
       printf '%s\t%s\t%s\t%s\n' "$mode" "${unit%.service}" "$directory" "$data"
-    done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null)
+    done < <(systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null || true)
   fi
   if [[ "$panel" == nezha ]] && command -v rc-service >/dev/null 2>&1 \
     && [[ -f /etc/init.d/nezha-dashboard && -f /opt/nezha/dashboard/data/sqlite.db ]]; then
@@ -3700,24 +3701,24 @@ verify_directory_archive_file() {
   [[ -f "$archive" ]] || die "备份文件不存在：$archive"
   work="$(mktemp -d "$TMP_DIR/verify-directory.XXXXXX")"
   register_temp "$work"
-  CURRENT_STEP="检查自定义目录备份外层结构"
-  validate_tar_member_types "$archive" plain "-" || die "自定义目录外层 TAR 含有非普通文件条目。"
+  CURRENT_STEP="检查 $application 备份外层结构"
+  validate_tar_member_types "$archive" plain "-" || die "备份外层 TAR 含有非普通文件条目。"
   mapfile -t members < <(tar -tf "$archive")
-  [[ "${#members[@]}" -eq 3 ]] || die "自定义目录备份应包含 3 个文件，实际为 ${#members[@]} 个。"
+  [[ "${#members[@]}" -eq 3 ]] || die "备份应包含 3 个文件，实际为 ${#members[@]} 个。"
   for member in "${members[@]}"; do
     case "$member" in
       "$payload") payload_found="$((payload_found + 1))" ;;
       manifest.txt) manifest_found="$((manifest_found + 1))" ;;
       SHA256SUMS) checksums_found="$((checksums_found + 1))" ;;
-      *) die "自定义目录备份包含异常文件：$member" ;;
+      *) die "备份包含异常文件：$member" ;;
     esac
   done
   [[ "$payload_found" -eq 1 && "$manifest_found" -eq 1 && "$checksums_found" -eq 1 ]] \
-    || die "自定义目录备份内的固定文件必须各出现一次。"
+    || die "备份内的固定文件必须各出现一次。"
   tar --no-same-owner --no-same-permissions -xf "$archive" -C "$work"
   expected_checksum_files=("$payload" manifest.txt)
   if grep -Eqv '^[0-9a-fA-F]{64} [ *][A-Za-z0-9._-]+$' "$work/SHA256SUMS"; then
-    die "自定义目录 SHA256SUMS 格式不安全或不受支持。"
+    die "SHA256SUMS 格式不安全或不受支持。"
   fi
   mapfile -t checksum_files < <(awk '{name=$2; sub(/^\*/, "", name); print name}' "$work/SHA256SUMS")
   [[ "${#checksum_files[@]}" -eq 2 ]] || die "自定义目录 SHA256SUMS 必须正好包含 2 条记录。"
@@ -3729,7 +3730,7 @@ verify_directory_archive_file() {
   done
   (cd "$work" && sha256sum -c SHA256SUMS)
   grep -qx "application=$application" "$work/manifest.txt" || die "manifest 缺少正确的备份类型标记。"
-  grep -qx 'backup_format=1' "$work/manifest.txt" || die "自定义目录备份格式不受支持。"
+  grep -qx 'backup_format=1' "$work/manifest.txt" || die "备份格式不受支持。"
   validate_tar_member_types "$work/$payload" gzip "-d" \
     || die "$payload 含有符号链接或特殊文件。"
   validate_inner_tar_paths "$work/$payload" "$kind" \
