@@ -20,13 +20,13 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile tests/pty-run.py
       - name: Discovery test syntax
-        run: shellcheck -S warning -x tests/dujiao-discovery.sh tests/workflow.sh tests/probe-backups.sh
+        run: shellcheck -S warning -x tests/dujiao-discovery.sh tests/workflow.sh tests/probe-backups.sh tests/reset-config.sh
       - name: ShellCheck
         run: shellcheck -S warning -x dujiao-backup.sh tests/fake-ossutil tests/integration-komari.sh tests/integration-directory.sh tests/integration-mysql.sh tests/integration-oss.sh tests/integration-sftp.sh
       - name: Built-in self test
         run: bash dujiao-backup.sh self-test
       - name: Version contract
-        run: test "$(bash dujiao-backup.sh version)" = "1.4.0"
+        run: test "$(bash dujiao-backup.sh version)" = "1.5.0"
 
   debian:
     runs-on: ubuntu-latest
@@ -55,8 +55,10 @@ jobs:
         run: bash tests/dujiao-discovery.sh
       - name: Exercise backups, failed uploads, retention, timer and update recovery
         run: bash tests/workflow.sh
-      - name: Identify probe deployments, restore backups and recover after interruption
+      - name: Identify probe deployments and restore online WAL snapshots without stopping panels
         run: bash tests/probe-backups.sh
+      - name: Remove old configuration and schedules while preserving backups and unrelated jobs
+        run: bash tests/reset-config.sh
       - name: Create a complete SQLite backup and enforce retention
         run: |
           set -Eeuo pipefail

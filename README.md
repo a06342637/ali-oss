@@ -8,9 +8,9 @@
 
 面向 Debian / Ubuntu 服务器的专业交互式备份管理器。一个脚本统一管理数据源、本地归档、远端同步、保留策略、定时任务、完整性校验和执行历史。当前仍是“一个活动任务配置”，可随时在五种类型之间切换。
 
-当前版本：`v1.4.0`
+当前版本：`v1.5.0`
 
-本次更新：新增哪吒 Docker/systemd/OpenRC 部署识别与停机一致性备份；Komari 支持自动识别 Docker 和官方二进制/systemd 数据目录；Region ID 按阿里云官方列表校验，错误输入无法进入下一项；目录写入冲突与首次备份失败会给出准确原因。
+本次更新：哪吒改用不停机 SQLite 在线快照，保留数据库与配置，排除 TSDB 历史文件；新增删除旧配置和备份计划任务的菜单及 `reset` 命令；兼容旧哪吒归档。Docker/systemd/OpenRC 自动识别、Komari 在线备份及 Region ID 校验继续支持。
 
 ## 功能概览
 
@@ -36,9 +36,9 @@
    - 支持指定数据库、全部业务数据库或全实例备份
 5. **探针备份（哪吒 Dashboard）**
    - 自动识别 Docker 数据挂载、systemd 工作目录和官方 OpenRC 部署
-   - 暂停原本运行的面板，复制完整数据后立即启动
-   - 包含 `data/config.yaml`、`sqlite.db`、WAL 和 data 内的 TSDB 数据
-   - 归档面板目录中的 Compose/程序文件及独立部署服务定义
+   - 不停机 SQLite Online Backup，包含 WAL 中已提交的数据
+   - 包含 `data/config.yaml`、`sqlite.db`，及存在时的 `backup.yaml`
+   - 保存 Compose、`.env` 和独立部署服务定义，排除 TSDB 历史文件
 
 ### 存储目标
 
@@ -108,6 +108,7 @@ dujiao-backup
  10) 检查并执行在线升级
  11) 显示宝塔计划任务命令
  12) 卸载管理器
+ 13) 删除旧配置和备份计划任务
   0) 退出
 ```
 
@@ -120,6 +121,7 @@ dujiao-backup
 - OSS 全部参数和版本控制删除策略
 - SFTP 主机、端口、用户、目录、主机指纹和专用密钥
 - systemd 定时间隔
+- 删除当前配置或本管理器的计划任务
 
 系统当前采用**单个当前任务**模型。切换任务类型不会删除原任务归档；保留策略只清理当前任务类型的标准文件名，历史页面会集中显示五种类型的所有归档。
 
@@ -336,13 +338,21 @@ manifest.txt
 SHA256SUMS
 ```
 
-`dashboard.tar.gz` 内统一为 `dashboard/`：包含面板原目录的普通文件和目录、实际挂载的完整 `dashboard/data/`，以及独立安装的 `dashboard/backup-service.txt` 服务定义参考副本。数据库、WAL、配置、主题、面板内置备份设置和 data 内的 TSDB 都一起保存。Docker 数据即使挂载在另一个宿主机目录，也会写入归档中的 `dashboard/data/`。
+`dashboard.tar.gz` 内统一为 `dashboard/`，备份范围为：
 
-每轮按官方整目录方法，**先暂停 Dashboard，复制数据后立即启动，再压缩、校验和上传**。只启动备份前正在运行的面板；原本停止的面板保持停止。复制失败、停止失败或收到 Ctrl+C/SIGTERM 时，退出清理会尝试启动面板；启动失败会明确报错，停止上传及清理。此方法会短暂中断监控与告警，不停止 Agent。
+- `dashboard/data/sqlite.db`：SQLite 在线一致性快照，包含已提交的 WAL 数据。
+- `dashboard/data/config.yaml`：面板配置。
+- `dashboard/data/backup.yaml`：存在时保存内置备份设置。
+- 面板目录内存在的 `.env`、`docker-compose.yaml/yml`、`compose.yaml/yml`。
+- 独立安装的 `dashboard/backup-service.txt`：服务定义参考副本。
 
-当前支持标准 `data/config.yaml`、`data/sqlite.db` 布局。为避免遗漏或备份旧库，自定义 `-c/-db`、外部存储/证书路径、额外 Docker 挂载和通过环境变量设置的 TSDB/证书路径会被拒绝，并提示核对实际范围。符号链接及特殊文件同样拒绝。反向代理配置、外部证书和外部 TSDB 需要另行备份。
+**Dashboard 和 Agent 在备份期间保持运行，脚本不调用面板启停命令。** SQLite Online Backup 把数据库单独写入临时快照，再校验并打包；运行中的数据库主文件、WAL、SHM 不会直接复制进归档。配置在快照前后比较，若发生变化会重试；持续变化或快照失败时不会发布无效归档。
 
-Dashboard v2.8.0 及以上还提供[官方内置加密备份](https://nezha.wiki/guide/backup.html)，其 `.nzbak` 不包含 TSDB 和部署文件。本脚本生成普通 TAR 完整目录归档，请按下面的手动流程恢复。
+**TSDB 历史文件不包含在新归档中**，不受 TSDB 目录名、外部挂载或环境变量设置路径的影响。备份数据库和配置可以恢复账号、服务器列表、告警、通知、任务等面板数据；TSDB 曲线历史需另行保存才能恢复。脚本也不修改现有 TSDB 配置或原文件。
+
+当前支持标准 `data/config.yaml`、`data/sqlite.db` 布局。自定义 `-c/-db` 或单独覆盖核心文件的 Docker 挂载仍会拒绝，以避免备份到旧的默认文件。核心文件的符号链接与特殊文件拒绝；TSDB 等未归档目录不递归读取。反向代理、证书和程序运行环境请另行准备。
+
+新哪吒归档使用 `backup_format=2`，`v1.4.0` 的 `backup_format=1` 完整目录归档仍可校验与恢复。Dashboard v2.8.0 及以上也可使用[官方内置加密备份](https://nezha.wiki/guide/backup.html)；本脚本使用 TAR 归档，按下面的手动流程恢复。
 
 ### 恢复哪吒备份
 
@@ -353,7 +363,7 @@ tar -xf /opt/dujiao-backup/backups/nezha-YYYYMMDD-HHMMSS.tar -C /root/restore-ne
 tar -xzf /root/restore-nezha/dashboard.tar.gz -C /root/restore-nezha
 ```
 
-恢复到相同或兼容的 Dashboard 版本，先按实际部署方式停止目标面板并保留旧数据，再将解出的整个 `dashboard/data/` 放到目标实际数据目录，保留权限和所有权。Docker 可执行 `docker stop --time 60 <容器名>` / `docker start <容器名>`；独立安装使用 `systemctl stop/start nezha-dashboard` 或 `rc-service nezha-dashboard stop/start`。程序、Compose 和服务定义需按目标机器的架构、路径、镜像版本核对后使用。
+恢复时仍需停止目标面板：先使用相同或兼容的 Dashboard 版本，保留旧数据，再将解出的 `dashboard/data/` 放到目标实际数据目录，保留权限和所有权。不要让旧的 `sqlite.db-wal`、`sqlite.db-shm`、`sqlite.db-journal` 留在恢复后的数据库旁，建议将旧 data 目录移到单独的保留位置后恢复。新归档不含 TSDB 历史，面板启动后会重新积累。Docker 可执行 `docker stop --time 60 <容器名>` / `docker start <容器名>`；独立安装使用 `systemctl stop/start nezha-dashboard` 或 `rc-service nezha-dashboard stop/start`。程序、Compose 和服务定义需按目标机器的架构、路径、镜像版本核对后使用。
 
 恢复后直接启动，检查登录、Agent 重连、配置和历史数据。不要再次运行哪吒“安装面板/修改配置”，避免覆盖已恢复的配置；迁移和详细启停步骤请参照官方说明。
 
@@ -473,6 +483,7 @@ dujiao-backup backup            # 执行当前任务
 dujiao-backup status            # 当前任务详情
 dujiao-backup history           # 执行记录和本地归档历史
 dujiao-backup configure         # 统一配置中心
+dujiao-backup reset             # 删除旧配置或本管理器的计划任务
 dujiao-backup test              # 测试已启用远端
 dujiao-backup list-local        # 全部本地归档
 dujiao-backup list-remote       # OSS/SFTP 远端归档
@@ -482,6 +493,19 @@ dujiao-backup logs
 dujiao-backup update
 dujiao-backup version
 ```
+
+## 清除旧配置和计划任务
+
+运行 `dujiao-backup reset`，或从主菜单 **13) 删除旧配置和备份计划任务** 进入。配置中心也提供此入口，定时任务菜单可单独删除计划。
+
+可选择：
+
+1. **仅删除计划任务**：停用并删除 `dujiao-backup.timer/service`、其标准 `.conf` 覆盖配置和 root crontab 中直接调用本管理器的备份命令，配置里的定时启用标记改为关闭。
+2. **删除配置和计划任务**：完成上述清理后删除 `config.conf` 及未完成写入的临时配置，可使用 `dujiao-backup install` 从头配置。
+
+清理需要输入 `DELETE-SCHEDULES` 或 `DELETE-CONFIG` 确认。已有备份、日志、运行历史和 SSH 密钥保留；不会操作哪吒或 Komari 的服务。备份正在执行时会拒绝清理。配置缺失或损坏也可直接使用 `reset` 清除残留。
+
+root cron 清理只匹配直接执行 `dujiao-backup backup`、已安装脚本或命令入口的任务，保留其他任务、环境变量和注释。通过宝塔生成的包装脚本及面板内的计划任务记录，请在宝塔计划任务页面删除。
 
 ## 文件位置
 
@@ -524,13 +548,14 @@ dujiao-backup version
 dujiao-backup update
 ```
 
-`v1.4.0` 保持 `CONFIG_VERSION=1`，旧配置可直接加载：
+`v1.5.0` 保持 `CONFIG_VERSION=1`，旧配置可直接加载：
 
 - 旧配置没有新增字段时自动使用安全默认值
 - 原 `dujiao` / `komari` 任务不受影响
 - 原归档名、OSS/SFTP 标记和保留策略继续兼容
 - 进入配置中心后可切换到 `directory`、`mysql` 或 `nezha`；旧 Komari 配置默认继续使用 Docker
 - 已把 `/opt/nezha` 配置成自定义目录的用户，升级后请进入配置中心，改选 **5) 哪吒**并确认识别的部署方式
+- 已配置为哪吒的任务升级后自动使用不停机备份；新归档排除 TSDB，旧完整目录归档仍可校验
 
 ## 系统要求
 
@@ -556,7 +581,8 @@ GitHub Actions 包含：
 - Debian bookworm / trixie 自检
 - Dujiao SQLite / PostgreSQL 集成测试
 - Komari WAL 一致性测试
-- 哪吒 Docker/systemd/OpenRC 识别、完整数据恢复、停止状态保留、失败与中断后恢复运行测试
+- 哪吒 Docker/systemd/OpenRC 识别、在线 WAL 快照恢复、配置变更重试、TSDB 排除与旧归档兼容测试
+- 删除配置、定时器及 root cron，取消确认、运行互斥、失败保护和无关任务保留测试
 - Region ID 错误输入拦截、Endpoint 地域匹配、Komari 二进制 WAL 在线快照恢复测试
 - 自定义目录备份、恢复、保留与恶意链接拒绝测试
 - MySQL/MariaDB TCP 与 Docker 模式备份、校验和真实恢复测试

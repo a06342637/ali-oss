@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 readonly PROGRAM_NAME="Server Backup Manager"
-readonly VERSION="1.4.0"
+readonly VERSION="1.5.0"
 readonly REPOSITORY_URL="https://github.com/a06342637/ali-oss"
 readonly RAW_SCRIPT_URL="https://raw.githubusercontent.com/a06342637/ali-oss/main/dujiao-backup.sh"
 readonly INSTALL_DIR="/opt/dujiao-backup"
@@ -35,8 +35,6 @@ PENDING_ARCHIVE=""
 ACTIVE_BACKUP_RUN=0
 ACTIVE_RUN_ID=""
 ACTIVE_RUN_STARTED=""
-NEZHA_RESUME_MODE=""
-NEZHA_RESUME_TARGET=""
 declare -a TEMP_PATHS=()
 
 CONFIG_VERSION="1"
@@ -162,9 +160,6 @@ finish_log_capture() {
 cleanup() {
   local path
   set +e
-  if [[ -n "$NEZHA_RESUME_MODE" ]]; then
-    resume_nezha_dashboard || error "哪吒面板自动启动失败，请手动启动：$NEZHA_RESUME_MODE / $NEZHA_RESUME_TARGET"
-  fi
   if [[ "$ACTIVE_BACKUP_RUN" -eq 1 ]]; then
     finish_backup_history "failed" "$CREATED_ARCHIVE" "$CURRENT_STEP"
   fi
@@ -204,7 +199,7 @@ backup_task_name() {
   case "$BACKUP_TYPE" in
     dujiao) printf 'Dujiao-Next 发卡完整备份' ;;
     komari) printf 'Komari 探针完整备份' ;;
-    nezha) printf '哪吒 Dashboard 完整备份' ;;
+    nezha) printf '哪吒 Dashboard 在线备份（不含 TSDB）' ;;
     directory) printf '%s' "$CUSTOM_DIR_NAME" ;;
     mysql) printf '%s' "$MYSQL_TASK_NAME" ;;
     *) printf '未知任务' ;;
@@ -1543,25 +1538,42 @@ nezha_mount_source() {
   printf '%s' "$output"
 }
 
+validate_nezha_directory_root() {
+  local directory="$1"
+  is_safe_local_absolute_path "$directory" || die "哪吒目录必须是安全的绝对路径：$directory"
+  [[ -d "$directory" && ! -L "$directory" ]] || die "哪吒目录不存在或是符号链接：$directory"
+  [[ "$(readlink -f -- "$directory")" == "$directory" ]] || die "哪吒目录必须使用真实路径：$directory"
+  case "$directory/" in "$BACKUP_DIR/"*) die "不能使用备份输出目录作为哪吒数据源。";; esac
+}
+
 validate_nezha_deployment() {
-  local actual runtime_args="" runtime_env=""
+  local actual runtime_args="" file
   command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 尚未安装。"
   [[ "$NEZHA_MODE" == docker || "$NEZHA_MODE" == systemd || "$NEZHA_MODE" == openrc ]] || die "哪吒部署方式无效。"
   [[ "$NEZHA_CONTAINER" =~ ^[A-Za-z0-9_.-]+$ && "$NEZHA_SERVICE" =~ ^[A-Za-z0-9_.@-]+$ ]] || die "哪吒容器或服务名无效。"
-  (CUSTOM_DIR="$NEZHA_DASHBOARD_DIR"; validate_custom_directory)
-  (CUSTOM_DIR="$NEZHA_DATA_DIR"; validate_custom_directory)
+  validate_nezha_directory_root "$NEZHA_DASHBOARD_DIR"
+  validate_nezha_directory_root "$NEZHA_DATA_DIR"
   [[ -f "$NEZHA_DATA_DIR/config.yaml" && -f "$NEZHA_DATA_DIR/sqlite.db" ]] \
     || die "哪吒 data 目录必须包含 config.yaml 和 sqlite.db：$NEZHA_DATA_DIR"
+  for file in "$NEZHA_DATA_DIR/config.yaml" "$NEZHA_DATA_DIR/sqlite.db" "$NEZHA_DATA_DIR/backup.yaml"; do
+    [[ -e "$file" || -L "$file" ]] || continue
+    [[ -f "$file" && ! -L "$file" && -r "$file" ]] || die "哪吒备份文件必须是可读普通文件：$file"
+  done
   case "$NEZHA_MODE" in
     docker)
       command -v docker >/dev/null 2>&1 || die "没有找到 Docker。"
       actual="$(nezha_mount_source "$NEZHA_CONTAINER")" || die "哪吒容器必须唯一挂载 /dashboard/data。"
       [[ "$(normalize_absolute_path "$actual")" == "$NEZHA_DATA_DIR" ]] || die "哪吒容器的数据挂载已变化，请重新识别。"
-      # Other mounts may contain a custom database, config, TLS or TSDB files.
+      # TSDB and external certificates are not read. A mount overriding a core
+      # file could hide a different live database behind an old host file.
       actual="$(docker inspect --format '{{range .Mounts}}{{if ne .Destination "/dashboard/data"}}{{println .Destination}}{{end}}{{end}}' "$NEZHA_CONTAINER")"
-      [[ -z "$actual" ]] || die "哪吒容器含额外挂载，需先另行备份并核对：$actual"
+      while IFS= read -r file; do
+        case "$file" in
+          /dashboard/data/config.yaml|/dashboard/data/sqlite.db|/dashboard/data/sqlite.db-*|/dashboard/data/backup.yaml)
+            die "哪吒核心文件存在单独挂载，请核对实际数据源：$file" ;;
+        esac
+      done <<< "$actual"
       runtime_args="$(docker inspect --format '{{range .Config.Entrypoint}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' "$NEZHA_CONTAINER")"
-      runtime_env="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$NEZHA_CONTAINER")"
       ;;
     systemd)
       command -v systemctl >/dev/null 2>&1 || die "没有找到 systemctl。"
@@ -1569,7 +1581,6 @@ validate_nezha_deployment() {
       actual="$(systemctl show "$NEZHA_SERVICE" -p WorkingDirectory --value)"
       [[ "$(normalize_absolute_path "$actual")" == "$NEZHA_DASHBOARD_DIR" ]] || die "哪吒服务 WorkingDirectory 与面板目录不同，请重新识别。"
       runtime_args="$(systemctl show "$NEZHA_SERVICE" -p ExecStart --value)"
-      runtime_env="$(systemctl show "$NEZHA_SERVICE" -p Environment --value)"
       ;;
     openrc)
       command -v rc-service >/dev/null 2>&1 || die "没有找到 rc-service。"
@@ -1584,26 +1595,8 @@ validate_nezha_deployment() {
   if [[ "$runtime_args" =~ (^|[[:space:]])--?(c|db)(=|[[:space:]]) ]]; then
     die "哪吒使用自定义 -c/-db 启动参数，请先将配置和数据库统一到标准 data 目录并去掉参数，或另行备份实际路径。"
   fi
-  [[ "$runtime_env" != *NZ_TSDB_DATAPATH=* && "$runtime_env" != *NZ_HTTPS_TLSCERTPATH=* && "$runtime_env" != *NZ_HTTPS_TLSKEYPATH=* ]] \
-    || die "哪吒通过环境变量配置 TSDB 或证书路径，请先核对实际路径并写入 data/config.yaml，避免遗漏。"
-  # The standard layout is supported; refuse external paths instead of silently
-  # omitting them. They must be backed up separately as the official guide says.
-  actual="$(sed -nE 's/^[[:space:]]*(database|database_path|config|config_path|data_path|tls_cert_path|tls_key_path):[[:space:]]*(.*)/\2/p' "$NEZHA_DATA_DIR/config.yaml" | sed -E 's/[[:space:]]+#.*$//; s/["\x27]//g; s/[[:space:]]+$//')"
-  while IFS= read -r actual; do
-    [[ -n "$actual" ]] || continue
-    [[ "$actual" != *'/../'* && "$actual" != *'/..' ]] || die "哪吒配置存储路径含有 ..，无法确认完整备份范围。"
-    case "$actual" in
-      data|data/*|./data|./data/*) ;;
-      /*)
-        if [[ "$NEZHA_MODE" == docker ]]; then
-          [[ "$actual" == /dashboard/data/* ]] || die "哪吒配置引用 data 外部路径，需另行备份：$actual"
-        else
-          [[ "$actual" == "$NEZHA_DATA_DIR/"* ]] || die "哪吒配置引用 data 外部路径，需另行备份：$actual"
-        fi
-        ;;
-      *) die "哪吒配置含自定义存储或证书路径，需另行核对备份范围：$actual" ;;
-    esac
-  done <<< "$actual"
+  sqlite3 "$NEZHA_DATA_DIR/sqlite.db" '.timeout 30000' 'PRAGMA schema_version;' >/dev/null \
+    || die "无法读取哪吒 SQLite 数据库。"
 }
 
 choose_nezha_interactive() {
@@ -1647,8 +1640,8 @@ choose_nezha_interactive() {
   fi
   validate_nezha_deployment
   printf '\n部署方式：%s\n面板目录：%s\n实际数据：%s\n' "$NEZHA_MODE" "$NEZHA_DASHBOARD_DIR" "$NEZHA_DATA_DIR"
-  warn "按官方整目录备份方法，每轮会暂停 Dashboard，复制完整 data（含 TSDB）和面板文件后立即启动；Agent 不会停止。外部反向代理和证书需另行备份。"
-  prompt_yes_no confirmed "确认备份范围，并允许每轮备份短暂暂停哪吒面板" 1
+  info "使用 SQLite 在线快照；备份数据库、面板配置与部署配置，跳过 TSDB 历史数据。Dashboard 和 Agent 保持运行。"
+  prompt_yes_no confirmed "确认使用哪吒不停机备份（不含 TSDB 历史数据）" 1
   [[ "$confirmed" -eq 1 ]] || die "用户取消了哪吒备份配置。"
   success "哪吒备份源检查通过。"
 }
@@ -2085,7 +2078,7 @@ choose_backup_type_interactive() {
   printf '  2) 探针备份：Komari（识别 Docker/二进制，SQLite 一致性快照）\n'
   printf '  3) 自定义目录：备份任意指定目录的全部普通文件\n'
   printf '  4) MySQL 数据库：自动扫描本机/容器并执行一致性逻辑备份\n'
-  printf '  5) 探针备份：哪吒（识别 Docker/systemd/OpenRC，暂停面板后完整备份）\n'
+  printf '  5) 探针备份：哪吒（识别 Docker/systemd/OpenRC，不停机备份，不含 TSDB）\n'
   prompt_choice choice "请选择" 1 5 "$default_choice" 1
   case "$choice" in
     1) BACKUP_TYPE="dujiao"; choose_deployment_interactive ;;
@@ -2895,81 +2888,17 @@ create_komari_archive() {
   success "Komari 本地完整备份已生成：$archive_path（$(stat -c %s "$archive_path") 字节）"
 }
 
-resume_nezha_dashboard() {
-  [[ -n "$NEZHA_RESUME_MODE" ]] || return 0
-  info "启动备份前正在运行的哪吒面板：$NEZHA_RESUME_TARGET"
-  case "$NEZHA_RESUME_MODE" in
-    docker)
-      docker start "$NEZHA_RESUME_TARGET" >/dev/null || return 1
-      [[ "$(docker inspect --format '{{.State.Running}}' "$NEZHA_RESUME_TARGET")" == true ]] || return 1
-      ;;
-    systemd)
-      systemctl start "$NEZHA_RESUME_TARGET" || return 1
-      systemctl is-active --quiet "$NEZHA_RESUME_TARGET" || return 1
-      ;;
-    openrc)
-      rc-service "$NEZHA_RESUME_TARGET" start || return 1
-      rc-service "$NEZHA_RESUME_TARGET" status >/dev/null || return 1
-      ;;
-    *) return 1 ;;
-  esac
-  NEZHA_RESUME_MODE=""
-  NEZHA_RESUME_TARGET=""
-}
-
-pause_nezha_dashboard() {
-  local state target
-  CURRENT_STEP="暂停哪吒 Dashboard 以生成完整一致性备份"
-  case "$NEZHA_MODE" in
-    docker)
-      target="$(docker inspect --format '{{.Id}}' "$NEZHA_CONTAINER")"
-      [[ -n "$target" ]] || die "无法读取哪吒容器 ID。"
-      state="$(docker inspect --format '{{.State.Paused}}' "$target")"
-      [[ "$state" == false ]] || die "哪吒容器处于暂停状态，请先解除暂停后再备份。"
-      state="$(docker inspect --format '{{.State.Running}}' "$target")"
-      [[ "$state" == true || "$state" == false ]] || die "无法确认哪吒容器运行状态。"
-      if [[ "$state" == true ]]; then
-        NEZHA_RESUME_MODE=docker
-        NEZHA_RESUME_TARGET="$target"
-        docker stop --time 60 "$target" >/dev/null
-      fi
-      [[ "$(docker inspect --format '{{.State.Running}}' "$target")" == false ]] || die "哪吒容器没有成功停止。"
-      ;;
-    systemd)
-      state="$(systemctl show "$NEZHA_SERVICE" -p ActiveState --value)"
-      case "$state" in
-        active)
-          NEZHA_RESUME_MODE=systemd
-          NEZHA_RESUME_TARGET="$NEZHA_SERVICE"
-          systemctl stop "$NEZHA_SERVICE"
-          ;;
-        inactive|failed) ;;
-        *) die "哪吒服务正处于 $state 状态，无法安全暂停备份。" ;;
-      esac
-      state="$(systemctl show "$NEZHA_SERVICE" -p ActiveState --value)"
-      [[ "$state" == inactive || "$state" == failed ]] || die "哪吒服务没有成功停止。"
-      ;;
-    openrc)
-      if rc-service "$NEZHA_SERVICE" status >/dev/null; then
-        NEZHA_RESUME_MODE=openrc
-        NEZHA_RESUME_TARGET="$NEZHA_SERVICE"
-        rc-service "$NEZHA_SERVICE" stop
-      else
-        state="$?"
-        [[ "$state" -eq 3 ]] || die "无法确认哪吒 OpenRC 服务状态（退出码 $state）。"
-      fi
-      if rc-service "$NEZHA_SERVICE" status >/dev/null; then
-        die "哪吒 OpenRC 服务没有成功停止。"
-      else
-        [[ "$?" -eq 3 ]] || die "无法确认哪吒 OpenRC 服务已停止。"
-      fi
-      ;;
-  esac
+copy_nezha_deployment_file() {
+  local source="$1" destination="$2"
+  [[ -f "$source" && ! -L "$source" && -r "$source" ]] || die "哪吒部署配置必须是可读普通文件：$source"
+  cp -p -- "$source" "$destination"
+  cmp -s -- "$source" "$destination" || die "哪吒部署配置在备份期间发生变化，请重试：$source"
 }
 
 create_nezha_archive() {
   local stamp archive_name archive_path work partial service_file="" app_image="binary"
-  CURRENT_STEP="创建哪吒完整备份"
+  local attempt stable=0 file
+  CURRENT_STEP="创建哪吒不停机备份（不含 TSDB）"
   stamp="$(date +%Y%m%d-%H%M%S)"
   archive_name="nezha-$stamp.tar"
   archive_path="$BACKUP_DIR/$archive_name"
@@ -2981,7 +2910,7 @@ create_nezha_archive() {
   done
   work="$(mktemp -d "$TMP_DIR/backup-nezha-$stamp.XXXXXX")"
   register_temp "$work"
-  install -d -m 0700 "$work/dashboard"
+  install -d -m 0700 "$work/dashboard/data"
   partial="$BACKUP_DIR/.$archive_name.partial"
   ACTIVE_PARTIAL="$partial"
   if [[ "$NEZHA_MODE" == docker ]]; then
@@ -2991,35 +2920,64 @@ create_nezha_archive() {
   else
     service_file="/etc/init.d/$NEZHA_SERVICE"
   fi
-  info "开始创建哪吒完整备份：$archive_name"
-  pause_nezha_dashboard
-  # Recheck after stopping, and retain WAL/journal/TSDB files together. Nothing
-  # is read from a live database or from an old container mount.
-  CURRENT_STEP="复制已停止的哪吒面板和完整 data 目录"
-  validate_nezha_deployment
-  tar -C "$NEZHA_DASHBOARD_DIR" --exclude='./data' -cf - -- . | tar -C "$work/dashboard" -xf -
-  install -d -m 0700 "$work/dashboard/data"
-  tar -C "$NEZHA_DATA_DIR" -cf - -- . | tar -C "$work/dashboard/data" -xf -
+  info "开始创建哪吒在线备份：$archive_name；Dashboard 保持运行，TSDB 不进入归档。"
+  # Capture configuration around the online database snapshot. If settings are
+  # being rewritten, retry instead of publishing a database with a torn config.
+  for attempt in 1 2 3; do
+    CURRENT_STEP="读取哪吒在线备份源（第 $attempt 次）"
+    validate_nezha_deployment
+    for file in config.yaml backup.yaml; do
+      if [[ -e "$NEZHA_DATA_DIR/$file" || -L "$NEZHA_DATA_DIR/$file" ]]; then
+        cp -p -- "$NEZHA_DATA_DIR/$file" "$work/dashboard/data/$file"
+      else
+        rm -f -- "$work/dashboard/data/$file"
+      fi
+    done
+    CURRENT_STEP="创建哪吒 SQLite 在线快照（包含已提交的 WAL 数据）"
+    rm -f -- "$work/dashboard/data/sqlite.db" "$work/dashboard/data/sqlite.db-wal" "$work/dashboard/data/sqlite.db-shm" "$work/dashboard/data/sqlite.db-journal"
+    sqlite3 "$NEZHA_DATA_DIR/sqlite.db" '.timeout 30000' ".backup '$work/dashboard/data/sqlite.db'"
+    [[ -s "$work/dashboard/data/sqlite.db" ]] || die "哪吒 SQLite 在线快照为空。"
+    stable=1
+    for file in config.yaml backup.yaml; do
+      if [[ -f "$work/dashboard/data/$file" ]]; then
+        if [[ -L "$NEZHA_DATA_DIR/$file" ]] || ! cmp -s -- "$NEZHA_DATA_DIR/$file" "$work/dashboard/data/$file"; then stable=0; fi
+      elif [[ -e "$NEZHA_DATA_DIR/$file" || -L "$NEZHA_DATA_DIR/$file" ]]; then
+        stable=0
+      fi
+    done
+    [[ "$stable" -eq 0 ]] || break
+    warn "哪吒配置在数据库快照期间发生变化，正在重试。"
+  done
+  [[ "$stable" -eq 1 ]] || die "哪吒配置持续变化，未发布备份，请稍后重试。"
+  CURRENT_STEP="校验哪吒 SQLite 在线快照"
+  # Only the temporary snapshot changes journal mode; the live database is untouched.
+  sqlite3 "$work/dashboard/data/sqlite.db" 'PRAGMA journal_mode=DELETE;' >/dev/null
+  [[ "$(sqlite3 "$work/dashboard/data/sqlite.db" 'PRAGMA quick_check;')" == ok ]] || die "哪吒 SQLite 在线快照完整性校验失败。"
+  CURRENT_STEP="保存哪吒部署配置"
+  for file in .env docker-compose.yaml docker-compose.yml compose.yaml compose.yml; do
+    [[ -e "$NEZHA_DASHBOARD_DIR/$file" || -L "$NEZHA_DASHBOARD_DIR/$file" ]] || continue
+    copy_nezha_deployment_file "$NEZHA_DASHBOARD_DIR/$file" "$work/dashboard/$file"
+  done
+  if [[ -n "$service_file" ]]; then
+    [[ -f "$service_file" && -r "$service_file" ]] || die "无法读取哪吒服务定义：$service_file"
+    cp -L -- "$service_file" "$work/dashboard/backup-service.txt"
+    cmp -s -- "$service_file" "$work/dashboard/backup-service.txt" || die "哪吒服务定义在备份期间发生变化，请重试。"
+  fi
   chmod --reference="$NEZHA_DASHBOARD_DIR" "$work/dashboard"
   chown --reference="$NEZHA_DASHBOARD_DIR" "$work/dashboard"
   chmod --reference="$NEZHA_DATA_DIR" "$work/dashboard/data"
   chown --reference="$NEZHA_DATA_DIR" "$work/dashboard/data"
-  if [[ -n "$service_file" ]]; then
-    [[ -f "$service_file" ]] || die "无法读取哪吒服务定义：$service_file"
-    cp -L -- "$service_file" "$work/dashboard/backup-service.txt"
-  fi
-  CURRENT_STEP="恢复哪吒 Dashboard 运行"
-  resume_nezha_dashboard || die "哪吒面板启动失败；请检查服务日志并手动启动。"
-  CURRENT_STEP="校验哪吒已复制的 SQLite 数据库（含 WAL）"
-  [[ "$(sqlite3 "$work/dashboard/data/sqlite.db" 'PRAGMA quick_check;')" == ok ]] || die "哪吒 SQLite 数据库完整性校验失败。"
+  chown --reference="$NEZHA_DATA_DIR/sqlite.db" "$work/dashboard/data/sqlite.db"
+  chmod --reference="$NEZHA_DATA_DIR/sqlite.db" "$work/dashboard/data/sqlite.db"
+  CURRENT_STEP="打包哪吒数据库快照和配置"
   tar -C "$work" -czf "$work/dashboard.tar.gz" -- dashboard
   {
-    printf 'backup_manager_version=%s\nbackup_format=1\napplication=nezha\n' "$VERSION"
+    printf 'backup_manager_version=%s\nbackup_format=2\napplication=nezha\n' "$VERSION"
     printf 'created_at=%s\nhostname=%s\n' "$(now)" "$(hostname)"
     printf 'deployment_mode=%s\nsource_directory=%s\nhost_data_path=%s\n' "$NEZHA_MODE" "$NEZHA_DASHBOARD_DIR" "$NEZHA_DATA_DIR"
     printf 'container_name=%s\nservice_name=%s\napp_image=%s\n' "$NEZHA_CONTAINER" "$NEZHA_SERVICE" "$app_image"
-    printf 'payload=dashboard.tar.gz\nconsistency=stopped-dashboard\ntsdb=included-if-inside-data\n'
-    printf 'external_dependencies=reverse-proxy-and-external-certificates-require-separate-backup\n'
+    printf 'payload=dashboard.tar.gz\nconsistency=sqlite-online-backup\ntsdb=excluded\n'
+    printf 'external_dependencies=reverse-proxy-and-certificates-require-separate-backup\n'
   } > "$work/manifest.txt"
   (cd "$work"; sha256sum dashboard.tar.gz manifest.txt > SHA256SUMS; sha256sum -c SHA256SUMS >/dev/null)
   tar -C "$work" -cf "$partial" dashboard.tar.gz manifest.txt SHA256SUMS
@@ -3027,7 +2985,7 @@ create_nezha_archive() {
   mv -f -- "$partial" "$archive_path"
   ACTIVE_PARTIAL=""
   CREATED_ARCHIVE="$archive_path"
-  success "哪吒本地完整备份已生成：$archive_path"
+  success "哪吒不停机备份已生成：$archive_path（不含 TSDB）"
 }
 
 create_directory_archive() {
@@ -3542,8 +3500,14 @@ validate_inner_tar_paths() {
       directory)
         printf '%s\n' "$member" >> "$normalized_listing"
         ;;
-      nezha-dashboard)
+      nezha-dashboard|nezha-online)
         [[ "$member" == dashboard || "$member" == dashboard/ || "$member" == dashboard/* ]] || return 1
+        if [[ "$kind" == nezha-online ]]; then
+          case "$member" in
+            dashboard|dashboard/|dashboard/data|dashboard/data/|dashboard/data/sqlite.db|dashboard/data/config.yaml|dashboard/data/backup.yaml|dashboard/.env|dashboard/docker-compose.yaml|dashboard/docker-compose.yml|dashboard/compose.yaml|dashboard/compose.yml|dashboard/backup-service.txt) ;;
+            *) return 1 ;;
+          esac
+        fi
         case "$member" in
           dashboard/data/sqlite.db) komari_db_count="$((komari_db_count + 1))" ;;
           dashboard/data/config.yaml) config_count="$((config_count + 1))" ;;
@@ -3567,7 +3531,7 @@ validate_inner_tar_paths() {
       && "$count" -eq "$((config_count + env_count + compose_count))" ]]
   elif [[ "$kind" == "komari-data" ]]; then
     [[ "$count" -gt 1 && "$komari_db_count" -eq 1 ]]
-  elif [[ "$kind" == nezha-dashboard ]]; then
+  elif [[ "$kind" == nezha-dashboard || "$kind" == nezha-online ]]; then
     [[ "$komari_db_count" -eq 1 && "$config_count" -eq 1 ]]
   else
     [[ "$count" -gt 0 ]]
@@ -3730,7 +3694,13 @@ verify_directory_archive_file() {
   done
   (cd "$work" && sha256sum -c SHA256SUMS)
   grep -qx "application=$application" "$work/manifest.txt" || die "manifest 缺少正确的备份类型标记。"
-  grep -qx 'backup_format=1' "$work/manifest.txt" || die "备份格式不受支持。"
+  if [[ "$application" == nezha ]] && grep -qx 'backup_format=2' "$work/manifest.txt"; then
+    kind=nezha-online
+    grep -qx 'consistency=sqlite-online-backup' "$work/manifest.txt" || die "哪吒在线备份缺少一致性标记。"
+    grep -qx 'tsdb=excluded' "$work/manifest.txt" || die "哪吒在线备份缺少 TSDB 排除标记。"
+  else
+    grep -qx 'backup_format=1' "$work/manifest.txt" || die "备份格式不受支持。"
+  fi
   validate_tar_member_types "$work/$payload" gzip "-d" \
     || die "$payload 含有符号链接或特殊文件。"
   validate_inner_tar_paths "$work/$payload" "$kind" \
@@ -4005,7 +3975,7 @@ print_backup_source_details() {
       printf 'SQLite 数据库  : %s\n' "$KOMARI_DB_FILE"
       ;;
     nezha)
-      printf '任务名称       : 哪吒 Dashboard 完整备份\n'
+      printf '任务名称       : 哪吒 Dashboard 在线备份\n'
       printf '部署方式       : %s\n' "$NEZHA_MODE"
       printf '面板目录       : %s\n' "$NEZHA_DASHBOARD_DIR"
       printf '实际 data 目录 : %s\n' "$NEZHA_DATA_DIR"
@@ -4014,7 +3984,8 @@ print_backup_source_details() {
       else
         printf '面板服务       : %s\n' "$NEZHA_SERVICE"
       fi
-      printf '一致性策略     : 暂停面板，复制完整 data（含 TSDB），立即恢复原运行状态\n'
+      printf '一致性策略     : SQLite 在线快照，Dashboard 保持运行\n'
+      printf '备份范围       : 数据库、面板配置和部署配置；TSDB 历史文件不包含\n'
       ;;
     directory)
       printf '任务名称       : %s\n' "$CUSTOM_DIR_NAME"
@@ -4506,6 +4477,137 @@ complete_configuration_wizard() {
   success "完整配置向导已完成。"
 }
 
+remove_manager_cron_entries() {
+  local previous updated removed diagnostics latest count rc
+  command -v crontab >/dev/null 2>&1 || return 0
+  previous="$(mktemp "$TMP_DIR/reset-cron-old.XXXXXX")"
+  updated="$(mktemp "$TMP_DIR/reset-cron-new.XXXXXX")"
+  removed="$(mktemp "$TMP_DIR/reset-cron-removed.XXXXXX")"
+  diagnostics="$(mktemp "$TMP_DIR/reset-cron-error.XXXXXX")"
+  latest="$(mktemp "$TMP_DIR/reset-cron-latest.XXXXXX")"
+  register_temp "$previous"; register_temp "$updated"; register_temp "$removed"
+  register_temp "$diagnostics"; register_temp "$latest"
+  CURRENT_STEP="读取 root 的备份计划任务"
+  if LC_ALL=C crontab -u root -l > "$previous" 2> "$diagnostics"; then
+    :
+  else
+    rc="$?"
+    if [[ "$rc" -eq 1 ]] && grep -Eq '^no crontab for root[[:space:]]*$' "$diagnostics"; then return 0; fi
+    die "无法读取 root crontab，未继续清除配置（退出码 $rc）。"
+  fi
+  # Match a direct invocation, not a comment, echo or an unrelated shell job.
+  awk -v script="$INSTALLED_SCRIPT" -v link="$COMMAND_LINK" -v removed="$removed" '
+    function unquote(value, q) {
+      q = substr(value, 1, 1)
+      if ((q == "\"" || q == sprintf("%c", 39)) && substr(value, length(value), 1) == q)
+        return substr(value, 2, length(value) - 2)
+      return value
+    }
+    /^[[:space:]]*(#|$)/ { print; next }
+    {
+      start = ($1 ~ /^@/) ? 2 : 6
+      if (NF < start + 1) { print; next }
+      command = unquote($start)
+      if (command == "bash" || command == "/bin/bash" || command == "/usr/bin/bash") start++
+      command = unquote($start)
+      if ((command == "dujiao-backup" || command == script || command == link) && unquote($(start + 1)) == "backup")
+        print > removed
+      else print
+    }
+  ' "$previous" > "$updated"
+  count="$(wc -l < "$removed" | tr -d ' ')"
+  [[ "$count" -gt 0 ]] || return 0
+  CURRENT_STEP="删除 root 中直接调用本管理器的计划任务"
+  LC_ALL=C crontab -u root -l > "$latest" || die "清理前无法复核 root crontab，未写入修改。"
+  cmp -s -- "$previous" "$latest" || die "root crontab 在清理期间发生变化，已停止，请重试。"
+  crontab -u root "$updated"
+  success "已删除 $count 条直接调用本管理器的 root cron 计划。"
+}
+
+remove_manager_unit_overrides() {
+  local directory="$1.d"
+  if [[ -L "$directory" ]]; then
+    rm -f -- "$directory"
+  elif [[ -d "$directory" ]]; then
+    find -P "$directory" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) -name '*.conf' -delete
+    rmdir -- "$directory" 2>/dev/null || warn "已清除 $directory 的 .conf 覆盖配置，其余自定义文件请自行核对。"
+  fi
+}
+
+remove_manager_schedules() {
+  local state
+  CURRENT_STEP="删除本管理器的 systemd 计划任务"
+  if systemd_available; then
+    state="$(systemctl show dujiao-backup.timer -p LoadState --value 2>/dev/null || true)"
+    if [[ "$state" == loaded || -e "$TIMER_FILE" || -L "$TIMER_FILE" ]]; then
+      systemctl disable --now dujiao-backup.timer
+    fi
+    state="$(systemctl show dujiao-backup.service -p LoadState --value 2>/dev/null || true)"
+    if [[ "$state" == loaded ]]; then systemctl stop dujiao-backup.service; fi
+  fi
+  rm -f -- "$SERVICE_FILE" "$TIMER_FILE" "${TIMER_FILE%/*}/timers.target.wants/${TIMER_FILE##*/}"
+  remove_manager_unit_overrides "$SERVICE_FILE"
+  remove_manager_unit_overrides "$TIMER_FILE"
+  if systemd_available; then systemctl daemon-reload; fi
+  remove_manager_cron_entries
+}
+
+reset_command() {
+  local mode="${1:-}" choice confirmation expected
+  require_root
+  require_tty
+  ensure_runtime_dirs
+  heading "清除旧配置和备份计划任务"
+  case "$mode" in
+    schedules) choice=1 ;;
+    all) choice=2 ;;
+    "")
+      printf '  1) 仅删除本管理器的计划任务\n'
+      printf '  2) 删除当前配置和本管理器的计划任务（保留备份）\n'
+      printf '  0) 取消\n'
+      prompt_choice choice "请选择" 0 2 0
+      ;;
+    *) die "清理模式必须是 schedules 或 all，也可不填进入选择菜单。" ;;
+  esac
+  [[ "$choice" -ne 0 ]] || return 0
+  printf '\n计划范围：dujiao-backup.timer/service，以及 root crontab 中直接调用本管理器的备份命令。\n'
+  if [[ "$choice" -eq 2 ]]; then
+    printf '配置文件：%s\n' "$CONFIG_FILE"
+    printf '删除后可运行 dujiao-backup install 重新配置。\n'
+    expected=DELETE-CONFIG
+  else
+    expected=DELETE-SCHEDULES
+  fi
+  printf '已有备份、运行历史、日志和 SSH 密钥会保留。\n'
+  prompt_text confirmation "确认清理，请输入 $expected" "" 1
+  if [[ "$confirmation" != "$expected" ]]; then
+    warn "确认文字不匹配，已取消清理。"
+    return 0
+  fi
+  exec 9> "$LOCK_FILE"
+  flock -n 9 || die "已有备份正在运行，请等待完成后再清除配置或计划任务。"
+  remove_manager_schedules
+  if [[ "$choice" -eq 2 ]]; then
+    CURRENT_STEP="删除旧配置文件"
+    rm -f -- "$CONFIG_FILE" "$CONFIG_FILE".new.*
+    set_config_defaults
+    success "旧配置和本管理器计划任务已删除，可重新运行安装向导。"
+  else
+    if [[ -f "$CONFIG_FILE" ]]; then
+      if (load_config >/dev/null 2>&1); then
+        load_config
+        TIMER_ENABLED=0
+        save_config
+      else
+        warn "现有配置无效，已清除计划任务；可使用清除配置选项重新配置。"
+      fi
+    fi
+    success "本管理器的计划任务已删除。"
+  fi
+  flock -u 9
+  exec 9>&-
+}
+
 configuration_menu() {
   local choice
   while true; do
@@ -4522,8 +4624,9 @@ configuration_menu() {
     printf '  6) 管理定时任务全部参数\n'
     printf '  7) 重新运行完整配置向导\n'
     printf '  8) 测试当前已启用的远端目标\n'
+    printf '  9) 删除旧配置和备份计划任务\n'
     printf '  0) 返回主菜单\n'
-    prompt_choice choice "请选择" 0 8 0
+    prompt_choice choice "请选择" 0 9 0
     case "$choice" in
       1) show_configuration_summary ;;
       2) backup_source_configuration_menu; continue ;;
@@ -4537,6 +4640,7 @@ configuration_menu() {
       6) timer_menu; continue ;;
       7) complete_configuration_wizard ;;
       8) test_targets_command ;;
+      9) reset_command; [[ -f "$CONFIG_FILE" ]] || return 0 ;;
       0) return 0 ;;
     esac
     pause_for_enter
@@ -4555,8 +4659,9 @@ timer_menu() {
     printf '  3) 停用内置 systemd 定时\n'
     printf '  4) 查看 systemd 定时器状态\n'
     printf '  5) 显示宝塔计划任务命令\n'
+    printf '  6) 删除本管理器的计划任务\n'
     printf '  0) 返回\n'
-    prompt_choice choice "请选择" 0 5 0
+    prompt_choice choice "请选择" 0 6 0
     case "$choice" in
       1) enable_timer_interactive ;;
       2) edit_timer_interval_interactive ;;
@@ -4570,6 +4675,7 @@ timer_menu() {
         fi
         ;;
       5) show_baota_command ;;
+      6) reset_command schedules ;;
       0) return 0 ;;
     esac
     pause_for_enter
@@ -4631,8 +4737,9 @@ menu() {
     printf ' 10) 检查并执行在线升级\n'
     printf ' 11) 显示宝塔计划任务命令\n'
     printf ' 12) 卸载管理器\n'
+    printf ' 13) 删除旧配置和备份计划任务\n'
     printf '  0) 退出\n'
-    prompt_choice choice "请选择" 0 12 0
+    prompt_choice choice "请选择" 0 13 0
     case "$choice" in
       1) run_child_command backup ;;
       2) run_child_command status ;;
@@ -4656,11 +4763,13 @@ menu() {
         "$INSTALLED_SCRIPT" uninstall
         return 0
         ;;
+      13) run_child_command reset ;;
       0)
         printf '已退出。\n'
         return 0
         ;;
     esac
+    [[ -f "$CONFIG_FILE" ]] || return 0
     pause_for_enter
   done
 }
@@ -4842,7 +4951,7 @@ show_help() {
   cat <<HELP
 $PROGRAM_NAME v$VERSION
 
-支持 Dujiao-Next、Komari、自定义目录与 MySQL/MariaDB 数据库备份，
+支持 Dujiao-Next、Komari、哪吒、自定义目录与 MySQL/MariaDB 数据库备份，
 可写入本地、阿里云 OSS、SFTP/SSH 或双远端。
 
 用法：
@@ -4852,6 +4961,7 @@ $PROGRAM_NAME v$VERSION
   dujiao-backup status             查看当前任务、目标、计划和最近结果
   dujiao-backup history            查看执行记录和全部本地归档历史
   dujiao-backup configure          打开统一配置中心
+  dujiao-backup reset              清除旧配置或备份计划任务（保留备份）
   dujiao-backup test               测试已启用的远端目标
   dujiao-backup list-local         查看全部本地归档
   dujiao-backup list-remote        查看 OSS/SFTP 远端归档
@@ -4872,6 +4982,7 @@ main() {
     status) status_command ;;
     history) show_backup_history ;;
     configure) configure_command ;;
+    reset) reset_command "${2:-}" ;;
     timer-menu)
       require_root
       require_tty

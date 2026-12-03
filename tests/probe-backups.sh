@@ -16,8 +16,9 @@ sed -e '$d' \
   -e "s|/etc/init.d/|$fixture/init.d/|g" \
   -e 's|< /dev/tty|<\&8|g' \
   "$repo_dir/dujiao-backup.sh" > "$TEST_SUBJECT"
-mkdir -p "$fixture/nezha/data/tsdb" "$fixture/komari/data/themes" "$fixture/init.d"
-printf 'listen: ":8008"\n' > "$fixture/nezha/data/config.yaml"
+mkdir -p "$fixture/nezha/data/live-metrics" "$fixture/nezha/data/tsdb" "$fixture/komari/data/themes" "$fixture/init.d"
+printf 'listen: ":8008"\ntsdb:\n  data_path: data/live-metrics\n' > "$fixture/nezha/data/config.yaml"
+printf 'saved-backup-settings\n' > "$fixture/nezha/data/backup.yaml"
 printf 'historical-metrics\n' > "$fixture/nezha/data/tsdb/block"
 printf 'services: {dashboard: {}}\n' > "$fixture/nezha/docker-compose.yaml"
 printf 'dashboard-binary\n' > "$fixture/nezha/app"
@@ -104,10 +105,24 @@ rc-service() {
     *) return 1 ;;
   esac
 }
+sqlite3() {
+  if [[ "$*" == *'.backup '* && "$1" == "$TEST_ROOT/nezha/data/sqlite.db" ]]; then
+    [[ ! -f "$TEST_ROOT/fail-snapshot" ]] || return 23
+    command sqlite3 "$@" || return
+    if [[ -f "$TEST_ROOT/change-config-once" ]]; then
+      printf '# changed-once\n' >> "$TEST_ROOT/nezha/data/config.yaml"
+      rm -f -- "$TEST_ROOT/change-config-once"
+    elif [[ -f "$TEST_ROOT/change-config-always" ]]; then
+      printf '# changed-again\n' >> "$TEST_ROOT/nezha/data/config.yaml"
+    fi
+    return 0
+  fi
+  command sqlite3 "$@"
+}
 tar() {
-  if [[ "$*" == *"-C $TEST_ROOT/nezha/data -cf"* ]]; then
-    if [[ -f "$TEST_ROOT/interrupt-copy" ]]; then kill -TERM "$$"; return 1; fi
-    [[ ! -f "$TEST_ROOT/fail-copy" ]] || return 1
+  if [[ "$*" == *dashboard.tar.gz* && "$*" == *-czf* ]]; then
+    if [[ -f "$TEST_ROOT/interrupt-archive" ]]; then kill -TERM "$$"; return 1; fi
+    [[ ! -f "$TEST_ROOT/fail-archive" ]] || return 1
   fi
   if [[ -f "$TEST_ROOT/directory-changing" && "$*" == *directory.tar.gz* && "$*" == *-czf* ]]; then return 1; fi
   command tar "$@"
@@ -140,55 +155,7 @@ run 'docker() { [[ "$1" != ps ]] || return 0; return 1; }; panel_deployment_cand
 grep -q '^systemd' "$fixture/binary-candidates"
 grep -q '^binary' "$fixture/binary-candidates"
 
-for mode in docker systemd openrc; do
-  export TEST_MODE="$mode"
-  run 'BACKUP_TYPE=nezha; NEZHA_MODE="$TEST_MODE"; NEZHA_DASHBOARD_DIR="$TEST_ROOT/nezha"; NEZHA_DATA_DIR="$TEST_ROOT/nezha/data"; NEZHA_CONTAINER=nezha-id; MAX_BACKUPS=1; save_config'
-  : > "$fixture/actions"
-  run 'backup_command' > "$fixture/$mode.log"
-  [[ "$(cat "$fixture/running")" == true ]]
-  [[ "$(cat "$fixture/actions")" == $'stop\nstart' ]]
-  archive="$(find "$fixture/runtime/backups" -name 'nezha-*.tar' -print -quit)"
-  mkdir -p "$fixture/restore-$mode"
-  tar -xf "$archive" -C "$fixture/restore-$mode"
-  tar -xzf "$fixture/restore-$mode/dashboard.tar.gz" -C "$fixture/restore-$mode"
-  cmp "$fixture/nezha/data/config.yaml" "$fixture/restore-$mode/dashboard/data/config.yaml"
-  cmp "$fixture/nezha/data/tsdb/block" "$fixture/restore-$mode/dashboard/data/tsdb/block"
-  [[ "$(sqlite3 "$fixture/restore-$mode/dashboard/data/sqlite.db" 'SELECT count(*) FROM servers;')" == 1 ]]
-  [[ "$(find "$fixture/runtime/backups" -name 'nezha-*.tar' | wc -l)" -eq 1 ]]
-  run 'verify_archive_file "$(find "$BACKUP_DIR" -name "nezha-*.tar" -print -quit)"; status_command; show_archive_history' >> "$fixture/$mode.log"
-  if [[ "$mode" != docker ]]; then
-    cmp "$fixture/init.d/nezha-dashboard" "$fixture/restore-$mode/dashboard/backup-service.txt"
-  fi
-done
-
-# A pre-stopped service stays stopped; failures/signals must restart a running one.
-printf 'false\n' > "$fixture/running"
-: > "$fixture/actions"
-run 'backup_command' > "$fixture/stopped.log"
-[[ "$(cat "$fixture/running")" == false && ! -s "$fixture/actions" ]]
-printf 'true\n' > "$fixture/running"
-for failure in fail-copy fail-stop interrupt-copy; do
-  touch "$fixture/$failure"
-  expect_failure "$failure" 'backup_command'
-  [[ "$(cat "$fixture/running")" == true ]]
-  [[ "$(tail -n 1 "$fixture/runtime/state/backup-history.tsv" | cut -f5)" == failed ]]
-  [[ "$(find "$fixture/runtime/backups" -name '*.partial' | wc -l)" -eq 0 ]]
-  rm -f -- "$fixture/$failure"
-done
-touch "$fixture/fail-start"
-expect_failure fail-start 'backup_command'
-[[ "$(cat "$fixture/running")" == false ]]
-rm -f -- "$fixture/fail-start"
-printf 'true\n' > "$fixture/running"
-run 'load_config; NEZHA_MODE=docker; save_config'
-touch "$fixture/changed-mount"
-expect_failure changed-mount 'backup_command'
-rm -f -- "$fixture/changed-mount"
-ln -s /etc/passwd "$fixture/nezha/data/escape"
-expect_failure unsafe-file 'backup_command'
-rm -f -- "$fixture/nezha/data/escape"
-
-# Komari's binary mode uses the same consistent SQLite archive and no Docker.
+# Keep committed WAL data and an uncommitted transaction live during backups.
 cat > "$fixture/wal.py" <<'PYTHON'
 import pathlib
 import sqlite3
@@ -196,11 +163,16 @@ import sys
 import time
 
 root = pathlib.Path(sys.argv[1])
-connection = sqlite3.connect(root / "komari/data/komari.db")
-connection.execute("PRAGMA journal_mode=WAL")
-connection.execute("PRAGMA wal_autocheckpoint=0")
-connection.execute("INSERT INTO clients VALUES(8)")
-connection.commit()
+connections = []
+for database, table, committed in [("nezha/data/sqlite.db", "servers", 2), ("komari/data/komari.db", "clients", 8)]:
+    connection = sqlite3.connect(root / database)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA wal_autocheckpoint=0")
+    connection.execute(f"INSERT INTO {table} VALUES(?)", (committed,))
+    connection.commit()
+    connections.append(connection)
+connections[0].execute("BEGIN IMMEDIATE")
+connections[0].execute("INSERT INTO servers VALUES(3)")
 (root / "wal-ready").touch()
 while True:
     time.sleep(1)
@@ -209,7 +181,79 @@ python_cmd="$(command -v python3 || command -v python)"
 "$python_cmd" "$fixture/wal.py" "$fixture" &
 wal_pid=$!
 for _ in {1..100}; do [[ ! -f "$fixture/wal-ready" ]] || break; sleep 0.1; done
-[[ -f "$fixture/wal-ready" && -s "$fixture/komari/data/komari.db-wal" ]]
+[[ -f "$fixture/wal-ready" && -s "$fixture/nezha/data/sqlite.db-wal" ]]
+ln -s /etc/passwd "$fixture/nezha/data/tsdb/ignored-link"
+for mode in docker systemd openrc; do
+  export TEST_MODE="$mode"
+  run 'BACKUP_TYPE=nezha; NEZHA_MODE="$TEST_MODE"; NEZHA_DASHBOARD_DIR="$TEST_ROOT/nezha"; NEZHA_DATA_DIR="$TEST_ROOT/nezha/data"; NEZHA_CONTAINER=nezha-id; MAX_BACKUPS=1; save_config'
+  : > "$fixture/actions"
+  run 'backup_command' > "$fixture/$mode.log"
+  [[ "$(cat "$fixture/running")" == true && ! -s "$fixture/actions" ]]
+  archive="$(find "$fixture/runtime/backups" -name 'nezha-*.tar' -print -quit)"
+  mkdir -p "$fixture/restore-$mode"
+  tar -xf "$archive" -C "$fixture/restore-$mode"
+  tar -xzf "$fixture/restore-$mode/dashboard.tar.gz" -C "$fixture/restore-$mode"
+  cmp "$fixture/nezha/data/config.yaml" "$fixture/restore-$mode/dashboard/data/config.yaml"
+  cmp "$fixture/nezha/data/backup.yaml" "$fixture/restore-$mode/dashboard/data/backup.yaml"
+  [[ "$(sqlite3 "$fixture/restore-$mode/dashboard/data/sqlite.db" 'SELECT id FROM servers ORDER BY id;')" == $'1\n2' ]]
+  [[ ! -e "$fixture/restore-$mode/dashboard/data/tsdb" && ! -e "$fixture/restore-$mode/dashboard/data/live-metrics" ]]
+  [[ ! -e "$fixture/restore-$mode/dashboard/data/sqlite.db-wal" && ! -e "$fixture/restore-$mode/dashboard/data/sqlite.db-shm" ]]
+  grep -qx 'consistency=sqlite-online-backup' "$fixture/restore-$mode/manifest.txt"
+  grep -qx 'tsdb=excluded' "$fixture/restore-$mode/manifest.txt"
+  [[ "$(find "$fixture/runtime/backups" -name 'nezha-*.tar' | wc -l)" -eq 1 ]]
+  run 'verify_archive_file "$(find "$BACKUP_DIR" -name "nezha-*.tar" -print -quit)"; status_command; show_archive_history' >> "$fixture/$mode.log"
+  if [[ "$mode" != docker ]]; then
+    cmp "$fixture/init.d/nezha-dashboard" "$fixture/restore-$mode/dashboard/backup-service.txt"
+  fi
+done
+
+# Old format-1 complete directory archives remain verifiable, including TSDB.
+mkdir -p "$fixture/legacy/dashboard/data/tsdb"
+cp "$fixture/restore-docker/dashboard/data/sqlite.db" "$fixture/legacy/dashboard/data/sqlite.db"
+cp "$fixture/nezha/data/config.yaml" "$fixture/legacy/dashboard/data/config.yaml"
+printf 'old-metrics\n' > "$fixture/legacy/dashboard/data/tsdb/block"
+tar -C "$fixture/legacy" -czf "$fixture/legacy/dashboard.tar.gz" dashboard
+printf 'application=nezha\nbackup_format=1\n' > "$fixture/legacy/manifest.txt"
+(cd "$fixture/legacy"; sha256sum dashboard.tar.gz manifest.txt > SHA256SUMS)
+tar -C "$fixture/legacy" -cf "$fixture/legacy.tar" dashboard.tar.gz manifest.txt SHA256SUMS
+run 'verify_archive_file "$TEST_ROOT/legacy.tar"' > "$fixture/legacy.log"
+
+# Format-2 archives cannot quietly include TSDB or unsafe SQLite sidecars.
+cp "$fixture/restore-docker/manifest.txt" "$fixture/legacy/manifest.txt"
+(cd "$fixture/legacy"; sha256sum dashboard.tar.gz manifest.txt > SHA256SUMS)
+tar -C "$fixture/legacy" -cf "$fixture/unwanted-tsdb.tar" dashboard.tar.gz manifest.txt SHA256SUMS
+expect_failure unwanted-tsdb 'verify_archive_file "$TEST_ROOT/unwanted-tsdb.tar"'
+
+# An originally stopped panel stays stopped, with no start/stop requests.
+printf 'false\n' > "$fixture/running"
+: > "$fixture/actions"
+run 'backup_command' > "$fixture/stopped.log"
+[[ "$(cat "$fixture/running")" == false && ! -s "$fixture/actions" ]]
+printf 'true\n' > "$fixture/running"
+run 'load_config; NEZHA_MODE=docker; save_config'
+touch "$fixture/change-config-once"
+run 'backup_command' > "$fixture/config-retry.log"
+grep -q '正在重试' "$fixture/config-retry.log"
+for failure in fail-snapshot fail-archive interrupt-archive change-config-always; do
+  old="$(find "$fixture/runtime/backups" -name 'nezha-*.tar' -print -quit)"
+  touch "$fixture/$failure"
+  expect_failure "$failure" 'backup_command'
+  [[ "$(cat "$fixture/running")" == true && ! -s "$fixture/actions" && -f "$old" ]]
+  [[ "$(tail -n 1 "$fixture/runtime/state/backup-history.tsv" | cut -f5)" == failed ]]
+  [[ "$(find "$fixture/runtime/backups" -name '*.partial' | wc -l)" -eq 0 ]]
+  rm -f -- "$fixture/$failure"
+done
+touch "$fixture/changed-mount"
+expect_failure changed-mount 'backup_command'
+rm -f -- "$fixture/changed-mount"
+ln -s /etc/passwd "$fixture/nezha/data/backup.yaml.link"
+mv "$fixture/nezha/data/backup.yaml" "$fixture/saved-backup.yaml"
+mv "$fixture/nezha/data/backup.yaml.link" "$fixture/nezha/data/backup.yaml"
+expect_failure unsafe-file 'backup_command'
+rm -f -- "$fixture/nezha/data/backup.yaml"
+mv "$fixture/saved-backup.yaml" "$fixture/nezha/data/backup.yaml"
+
+# Komari's binary mode uses the same consistent SQLite archive and no Docker.
 run 'BACKUP_TYPE=komari; KOMARI_MODE=binary; KOMARI_DATA_DIR="$TEST_ROOT/komari/data"; MAX_BACKUPS=1; save_config; docker() { return 99; }; backup_command' > "$fixture/komari.log"
 archive="$(find "$fixture/runtime/backups" -name 'komari-*.tar' -print -quit)"
 mkdir -p "$fixture/restore-komari"
@@ -220,6 +264,7 @@ tar -xzf "$fixture/restore-komari/data.tar.gz" -C "$fixture/restore-komari"
 cmp "$fixture/komari/data/themes/custom.css" "$fixture/restore-komari/data/themes/custom.css"
 
 # Active directory writes remain a clear failure, without uploading a bad snapshot.
+rm -f -- "$fixture/nezha/data/tsdb/ignored-link"
 run 'BACKUP_TYPE=directory; CUSTOM_DIR="$TEST_ROOT/nezha"; save_config'
 touch "$fixture/directory-changing"
 expect_failure directory-changing 'backup_command'
